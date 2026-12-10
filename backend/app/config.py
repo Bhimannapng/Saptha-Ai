@@ -14,23 +14,36 @@ os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 
 BRANCH_OPTIONS: list[dict[str, str]] = [
-    {"code": "CSE", "label": "Computer Science & Engineering (CSE)"},
-    {"code": "CSE (AI & ML)", "label": "CSE - Artificial Intelligence & Machine Learning (AIML)"},
-    {"code": "CSE (AI & DS)", "label": "CSE - Artificial Intelligence & Data Science (AIDS)"},
-    {"code": "CSE (AI)", "label": "CSE - Artificial Intelligence (AI)"},
-    {"code": "CSE (DS)", "label": "CSE - Data Science (DS)"},
-    {"code": "ISE", "label": "Information Science & Engineering (ISE)"},
-    {"code": "ECE", "label": "Electronics & Communication Engineering (ECE)"},
-    {"code": "EEE", "label": "Electrical & Electronics Engineering (EEE)"},
-    {"code": "ME", "label": "Mechanical Engineering (ME)"},
-    {"code": "CE", "label": "Civil Engineering (CE)"},
-    {"code": "BCA", "label": "Bachelor of Computer Applications (BCA)"},
-    {"code": "MCA", "label": "Master of Computer Applications (MCA)"},
-    {"code": "M.Tech", "label": "Master of Technology (M.Tech)"},
+    {"code": "CSE", "label": "Computer Science & Engineering (CSE)", "section_prefix": "CSE"},
+    {"code": "CSE (AI & ML)", "label": "CSE - Artificial Intelligence & Machine Learning (AIML)", "section_prefix": "CSEAIML"},
+    {"code": "CSE (AI & DS)", "label": "CSE - Artificial Intelligence & Data Science (AIDS)", "section_prefix": "CSEAIDS"},
+    {"code": "CSE (AI)", "label": "CSE - Artificial Intelligence (AI)", "section_prefix": "CSEAI"},
+    {"code": "CSE (DS)", "label": "CSE - Data Science (DS)", "section_prefix": "CSEDS"},
+    {"code": "ISE", "label": "Information Science & Engineering (ISE)", "section_prefix": "ISE"},
+    {"code": "ECE", "label": "Electronics & Communication Engineering (ECE)", "section_prefix": "ECE"},
+    {"code": "EEE", "label": "Electrical & Electronics Engineering (EEE)", "section_prefix": "EEE"},
+    {"code": "ME", "label": "Mechanical Engineering (ME)", "section_prefix": "MECH"},
+    {"code": "CE", "label": "Civil Engineering (CE)", "section_prefix": "CIVIL"},
+    {"code": "BCA", "label": "Bachelor of Computer Applications (BCA)", "section_prefix": "BCA"},
+    {"code": "MCA", "label": "Master of Computer Applications (MCA)", "section_prefix": "MCA"},
+    {"code": "M.Tech", "label": "Master of Technology (M.Tech)", "section_prefix": "MTECH"},
 ]
 
+MAX_SECTIONS_PER_BRANCH: int = 25
 SEMESTER_OPTIONS: list[int] = [1, 2, 3, 4, 5, 6, 7, 8]
-SECTION_OPTIONS: list[str] = ["A", "B", "C", "D", "E", "F"]
+
+BRANCH_SECTION_PREFIXES: dict[str, str] = {
+    b["code"]: b["section_prefix"] for b in BRANCH_OPTIONS
+}
+
+SECTIONS_BY_BRANCH: dict[str, list[str]] = {
+    b["code"]: [f"{b['section_prefix']}{i:02d}" for i in range(1, MAX_SECTIONS_PER_BRANCH + 1)]
+    for b in BRANCH_OPTIONS
+}
+
+SECTION_OPTIONS: list[str] = [
+    sec for b in BRANCH_OPTIONS for sec in SECTIONS_BY_BRANCH[b["code"]]
+]
 
 _BRANCH_ALIAS_MAP: dict[str, str] = {
     "cse": "CSE",
@@ -154,12 +167,55 @@ def canonicalize_branch(raw: str | None) -> str:
     return cleaned.upper() if len(cleaned) <= 6 else cleaned
 
 
-def canonicalize_section(raw: str | None) -> str:
-    """Normalize section strings such as 'Sec A' or 'a' into 'A'."""
+def get_sections_for_branch(branch: str | None) -> list[str]:
+    """Return valid section codes (01-25) for a canonical branch."""
+    canonical = canonicalize_branch(branch)
+    return SECTIONS_BY_BRANCH.get(canonical, [])
+
+
+def canonicalize_section(raw: str | None, branch: str | None = None) -> str:
+    """Normalize section strings such as 'cse-1', 'civil002', or '01' (with branch) into e.g. 'CSE01' or 'CIVIL02'."""
     if not raw:
         return ""
     cleaned = re.sub(r"^(sec(tion)?[\s.:_-]*)", "", raw.strip(), flags=re.IGNORECASE)
-    return cleaned.strip().upper()
+    compact = re.sub(r"[\s._-]+", "", cleaned).upper()
+
+    # Pure numeric section (e.g. '1' or '02') paired with a known branch -> prefix + 2-digit number.
+    if compact.isdigit() and branch:
+        num = int(compact)
+        prefix = BRANCH_SECTION_PREFIXES.get(canonicalize_branch(branch))
+        if prefix and 1 <= num <= MAX_SECTIONS_PER_BRANCH:
+            return f"{prefix}{num:02d}"
+
+    # Prefix + digits (handles extra leading zeros like CIVIL002 -> CIVIL02, CE02 -> CIVIL02, ME02 -> MECH02).
+    m = re.match(r"^([A-Z]+?)0*(\d{1,3})$", compact)
+    if m:
+        raw_prefix, num_str = m.groups()
+        num = int(num_str)
+        prefix_aliases = {
+            "CE": "CIVIL",
+            "CIVIL": "CIVIL",
+            "ME": "MECH",
+            "MECH": "MECH",
+            "AIML": "CSEAIML",
+            "CSEAIML": "CSEAIML",
+            "AIDS": "CSEAIDS",
+            "CSEAIDS": "CSEAIDS",
+            "AI": "CSEAI",
+            "CSEAI": "CSEAI",
+            "DS": "CSEDS",
+            "CSEDS": "CSEDS",
+            "MTECH": "MTECH",
+        }
+        mapped_prefix = prefix_aliases.get(raw_prefix, raw_prefix)
+        if branch:
+            branch_prefix = BRANCH_SECTION_PREFIXES.get(canonicalize_branch(branch))
+            if branch_prefix and mapped_prefix == branch_prefix and 1 <= num <= MAX_SECTIONS_PER_BRANCH:
+                return f"{branch_prefix}{num:02d}"
+        if 1 <= num <= MAX_SECTIONS_PER_BRANCH:
+            return f"{mapped_prefix}{num:02d}"
+
+    return compact
 
 
 def validate_and_normalize_srn(raw_srn: str, srn_regex: str) -> tuple[str, int | None]:

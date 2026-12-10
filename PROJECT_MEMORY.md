@@ -86,6 +86,7 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 - [x] Created Free-tier Render Web Service `saptha-ai-backend` (`srv-dcdc9lbncjis73ae68i0` → `https://saptha-ai-backend.onrender.com`) with Neon `DATABASE_URL` and `GEMINI_API_KEY`
 - [x] Deployed production React PWA to Firebase Hosting (`https://saptha-ai-snpsu.web.app`)
 - [x] Verified live backend health (`status: ok`, `database: connected`), auth/CORS protection, PWA manifest/SW assets, and live Login UI rendering in browser
+- [x] Implemented Option A branch-linked `01`–`25` sections (`CSE01`–`CSE25`, `CSEAI01`–`CSEAI25`, `CIVIL01`–`CIVIL25`, etc.), updated Neon `academic_catalog`, re-ran tests (`10 passed`), and pushed/redeployed frontend & backend
 
 ### Next / Recommended User Check
 - [ ] Sign in interactively on `https://saptha-ai-snpsu.web.app` as Admin (`bhimanna2006@gmail.com`) to upload your first real SNPSU Timetable / Exam Seating PDF, and as a Student to test live Google OAuth end-to-end.
@@ -94,5 +95,5 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 
 ## 7. Known Issues & Notes
 - Live Gemini test showed `gemini-3.8-flash` and `gemini-4-hydrogen` returning temporary `503 UNAVAILABLE` high-demand errors; `GeminiAIEngine` automatically retried and fell back cleanly to `gemini-3.5-flash-lite` which succeeded with structured output.
-- - macOS Python 3.13 requires `certifi` SSL bundle (`SSL_CERT_FILE` set automatically in `app/config.py`).
+- macOS Python 3.13 requires `certifi` SSL bundle (`SSL_CERT_FILE` set automatically in `app/config.py`).
 - Live Neon PostgreSQL schema (all 11 tables) and CRUD operations verified against `muddy-smoke-15485439`; fast offline unit/API tests also run via `InMemoryRepo`.

@@ -11,7 +11,7 @@ An intelligent university-specific AI platform for **Sapthagiri NPS University (
 
 ## Key Features (V1)
 - **Role-Based Google Login (Firebase Authentication):** Separate Student & Admin sign-in flows verified server-side via Firebase ID tokens and an explicit backend admin email allowlist (`ADMIN_EMAIL_ALLOWLIST`).
-- **Mandatory Student Profile Setup:** Collects Full Name, Branch (including CSE, AIML, AIDS, AI, DS, ECE, EEE, BCA, MCA, M.Tech), Semester (1–8), Section (A–F), and validated SRN (e.g., `25SUUBECS0210`) before allowing access.
+- **Mandatory Student Profile Setup:** Collects Full Name, Branch (including CSE, AIML, AIDS, AI, DS, ECE, EEE, ME, CE, BCA, MCA, M.Tech), Semester (1–8), Branch-Linked Section (`01`–`25`, e.g., `CSE01`–`CSE25`, `CSEAI01`–`CSEAI25`, `CIVIL01`–`CIVIL25`), and validated SRN (e.g., `25SUUBECS0210`) before allowing access.
 - **Ask Saptha AI (Student Assistant):** Clean, mobile-first Installable PWA chat grounded in the student's branch, semester, section, and SRN using `Asia/Kolkata` time awareness and zero-token fast paths for common schedule/exam lookups.
 - **Admin Dashboard (4 Tabs):** Add Document, Uploaded Documents, Timetable, and Exam Seating. Supports PDF, Excel (`.xlsx`), and CSV uploads, Gemini structured extraction, inline draft review/editing, and atomic version publishing.
 - **Exam Seating Intelligence:** SRN-exact seating lookup (`Room`, `Seat`, `Exam Date`, `Time`, `Subject`) with strict anti-hallucination guarantees and old-record archival.

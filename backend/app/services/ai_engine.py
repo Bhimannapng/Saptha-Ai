@@ -142,7 +142,7 @@ class GeminiAIEngine:
             "2. Convert all timings to 24-hour HH:MM format (e.g., 1:30 PM -> 13:30, 09:00 AM -> 09:00).\n"
             "3. day_of_week mapping: 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, 6=Sunday.\n"
             "4. NEVER invent missing classrooms, subject names, or timings. If unclear/missing, set the field to null, set needs_review=true, confidence='low', and describe why in review_note.\n"
-            "5. If a single document applies to one branch/semester/section, apply that branch/semester/section consistently to every entry.\n"
+            "5. If a single document applies to one branch/semester/section, apply that branch/semester/section consistently to every entry. Normalize section codes to branch+2-digit format when visible (e.g. CSE01, CSEAI02, CIVIL02).\n"
             f"Admin Hints -> Branch: {branch_hint or 'Detect from doc'}, Semester: {semester_hint or 'Detect from doc'}, Section: {section_hint or 'Detect from doc'}.\n"
         )
 

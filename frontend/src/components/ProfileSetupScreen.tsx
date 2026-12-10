@@ -34,6 +34,18 @@ export const ProfileSetupScreen: React.FC<ProfileSetupScreenProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const normalizedSrn = srn.replace(/\s+/g, '').toUpperCase();
+  const branchSections = useMemo(
+    () => (branch ? catalog.sections_by_branch?.[branch] || [] : []),
+    [branch, catalog.sections_by_branch]
+  );
+
+  const handleBranchChange = (nextBranch: string) => {
+    setBranch(nextBranch);
+    const allowed = nextBranch ? catalog.sections_by_branch?.[nextBranch] || [] : [];
+    if (!allowed.includes(section)) {
+      setSection('');
+    }
+  };
   const srnRegex = useMemo(() => {
     try {
       return new RegExp(catalog.srn_regex);
@@ -159,7 +171,7 @@ export const ProfileSetupScreen: React.FC<ProfileSetupScreenProps> = ({
                 id="branch"
                 required
                 value={branch}
-                onChange={(e) => setBranch(e.target.value)}
+                onChange={(e) => handleBranchChange(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-[#0B2252] focus:bg-white focus:ring-2 focus:ring-[#0B2252]/10"
               >
                 <option value="">Select your branch</option>
@@ -199,14 +211,15 @@ export const ProfileSetupScreen: React.FC<ProfileSetupScreenProps> = ({
                 <select
                   id="section"
                   required
+                  disabled={!branch}
                   value={section}
                   onChange={(e) => setSection(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-[#0B2252] focus:bg-white focus:ring-2 focus:ring-[#0B2252]/10"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-[#0B2252] focus:bg-white focus:ring-2 focus:ring-[#0B2252]/10 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  <option value="">Select</option>
-                  {catalog.sections.map((sec) => (
+                  <option value="">{branch ? 'Select section' : 'Select branch first'}</option>
+                  {branchSections.map((sec) => (
                     <option key={sec} value={sec}>
-                      Section {sec}
+                      {sec}
                     </option>
                   ))}
                 </select>

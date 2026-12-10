@@ -3,12 +3,14 @@ export type UserRole = 'student' | 'admin';
 export interface BranchOption {
   code: string;
   label: string;
+  section_prefix?: string;
 }
 
 export interface CatalogData {
   branches: BranchOption[];
   semesters: number[];
   sections: string[];
+  sections_by_branch: Record<string, string[]>;
   srn_regex: string;
   srn_example: string;
 }

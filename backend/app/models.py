@@ -40,7 +40,7 @@ class StudentProfileRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     branch: str = Field(min_length=2, max_length=60)
     semester: int = Field(ge=1, le=8)
-    section: str = Field(min_length=1, max_length=10)
+    section: str = Field(min_length=1, max_length=20)
     srn: str = Field(min_length=6, max_length=24)
 
     @field_validator("full_name")
@@ -92,7 +92,7 @@ class TimetableEntryExtracted(BaseModel):
     academic_term: str | None = Field(default=None, description="Semester or academic term if mentioned")
     branch: str = Field(description="Branch name/code e.g. CSE, CSE (AI & ML), ECE")
     semester: int | None = Field(default=None, description="Semester number 1-8 if explicitly stated")
-    section: str = Field(description="Section letter e.g. A, B, C")
+    section: str = Field(description="Section code e.g. CSE01, CSEAI02, CIVIL02")
     day_of_week: int = Field(ge=0, le=6, description="0=Monday, 1=Tuesday, ..., 5=Saturday, 6=Sunday")
     subject_name: str
     subject_code: str | None = None

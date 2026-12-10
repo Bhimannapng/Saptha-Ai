@@ -7,7 +7,13 @@ import io
 import pytest
 from pypdf import PdfWriter
 
-from app.config import canonicalize_branch, canonicalize_section, validate_and_normalize_srn
+from app.config import (
+    SECTIONS_BY_BRANCH,
+    canonicalize_branch,
+    canonicalize_section,
+    get_sections_for_branch,
+    validate_and_normalize_srn,
+)
 from app.services.ai_engine import estimate_cost_usd, normalize_hhmm
 from app.services.file_parser import (
     DocumentParseError,
@@ -22,8 +28,19 @@ def test_branch_and_section_canonicalization() -> None:
     assert canonicalize_branch("aiml") == "CSE (AI & ML)"
     assert canonicalize_branch("CSE - AI & DS") == "CSE (AI & DS)"
     assert canonicalize_branch("cse") == "CSE"
-    assert canonicalize_section("Sec a") == "A"
-    assert canonicalize_section("b") == "B"
+
+    assert len(get_sections_for_branch("CSE")) == 25
+    assert get_sections_for_branch("CSE")[0] == "CSE01"
+    assert get_sections_for_branch("CSE")[-1] == "CSE25"
+    assert get_sections_for_branch("CSE (AI)")[0] == "CSEAI01"
+    assert get_sections_for_branch("CE")[1] == "CIVIL02"
+    assert len(SECTIONS_BY_BRANCH) == 13
+
+    assert canonicalize_section("cse01") == "CSE01"
+    assert canonicalize_section("cse-2") == "CSE02"
+    assert canonicalize_section("01", branch="CSE") == "CSE01"
+    assert canonicalize_section("civil002", branch="CE") == "CIVIL02"
+    assert canonicalize_section("cseai02") == "CSEAI02"
 
 
 def test_srn_validation_rules() -> None:

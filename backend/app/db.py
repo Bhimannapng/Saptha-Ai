@@ -11,7 +11,14 @@ from typing import Any, Iterator
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from app.config import BRANCH_OPTIONS, SECTION_OPTIONS, SEMESTER_OPTIONS, canonicalize_branch, canonicalize_section
+from app.config import (
+    BRANCH_OPTIONS,
+    SECTION_OPTIONS,
+    SECTIONS_BY_BRANCH,
+    SEMESTER_OPTIONS,
+    canonicalize_branch,
+    canonicalize_section,
+)
 from app.services.ai_engine import normalize_hhmm
 from app.services.storage import StorageService
 
@@ -284,17 +291,28 @@ class DatabaseManager:
                     "branches": BRANCH_OPTIONS,
                     "semesters": SEMESTER_OPTIONS,
                     "sections": SECTION_OPTIONS,
+                    "sections_by_branch": SECTIONS_BY_BRANCH,
                 },
             }
             for key, val in defaults.items():
-                conn.execute(
-                    """
-                    INSERT INTO system_config (key, value)
-                    VALUES (%s, %s::jsonb)
-                    ON CONFLICT (key) DO NOTHING
-                    """,
-                    (key, json.dumps(val)),
-                )
+                if key == "academic_catalog":
+                    conn.execute(
+                        """
+                        INSERT INTO system_config (key, value, updated_at)
+                        VALUES (%s, %s::jsonb, NOW())
+                        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                        """,
+                        (key, json.dumps(val)),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO system_config (key, value)
+                        VALUES (%s, %s::jsonb)
+                        ON CONFLICT (key) DO NOTHING
+                        """,
+                        (key, json.dumps(val)),
+                    )
             conn.commit()
 
 
@@ -467,7 +485,7 @@ class PostgresRepository:
         flagged = 0
         for e in entries:
             branch = canonicalize_branch(e.get("branch")) or "UNSPECIFIED"
-            section = canonicalize_section(e.get("section")) or "A"
+            section = canonicalize_section(e.get("section"), branch=branch) or canonicalize_section("01", branch=branch) or "CSE01"
             semester = int(e.get("semester") or fallback_semester)
             day = int(e["day_of_week"])
             start = e["start_time"]
@@ -711,6 +729,7 @@ class PostgresRepository:
             if doc_category == "timetable" and timetable_entries is not None:
                 conn.execute("DELETE FROM timetable_entries WHERE version_id = %s", (version_id,))
                 for e in timetable_entries:
+                    canon_branch = canonicalize_branch(e["branch"])
                     conn.execute(
                         """
                         INSERT INTO timetable_entries (
@@ -724,9 +743,9 @@ class PostgresRepository:
                             e.get("id") or str(uuid.uuid4()),
                             version_id,
                             e.get("academic_term"),
-                            canonicalize_branch(e["branch"]),
+                            canon_branch,
                             int(e.get("semester") or 1),
-                            canonicalize_section(e["section"]),
+                            canonicalize_section(e["section"], branch=canon_branch),
                             int(e["day_of_week"]),
                             e["subject_name"].strip(),
                             e.get("subject_code"),
@@ -812,7 +831,7 @@ class PostgresRepository:
                         (
                             canonicalize_branch(override_branch) if override_branch else None,
                             override_semester,
-                            canonicalize_section(override_section) if override_section else None,
+                            canonicalize_section(override_section, branch=override_branch) if override_section else None,
                             ver_id,
                         ),
                     )
@@ -911,7 +930,7 @@ class PostgresRepository:
                   AND t.section = %s
                 ORDER BY t.day_of_week ASC, t.start_time ASC
                 """,
-                (canonicalize_branch(branch), semester, canonicalize_section(section)),
+                (canonicalize_branch(branch), semester, canonicalize_section(section, branch=branch)),
             ).fetchall()
             return [_serialize_row(r) for r in rows]  # type: ignore[misc]
 

@@ -87,7 +87,7 @@ def _try_fast_path(
     if is_next_class:
         if not tt["has_timetable"]:
             return (
-                f"No published timetable is available yet for **{profile['branch']} · Sem {profile['semester']} · Sec {profile['section']}**.",
+                f"No published timetable is available yet for **{profile['branch']} · Sem {profile['semester']} · {profile['section']}**.",
                 "unavailable",
                 [],
             )
@@ -105,7 +105,7 @@ def _try_fast_path(
             parts.append(_format_class_block(tt["next_class"], header))
         elif not tt["current_class"]:
             parts.append(
-                f"No upcoming classes were found on the published schedule for **{profile['branch']} · Sem {profile['semester']} · Sec {profile['section']}**."
+                f"No upcoming classes were found on the published schedule for **{profile['branch']} · Sem {profile['semester']} · {profile['section']}**."
             )
         return "\n\n".join(parts), "university_records", tt_refs
 
@@ -113,7 +113,7 @@ def _try_fast_path(
     if is_today_tomorrow:
         if not tt["has_timetable"]:
             return (
-                f"No published timetable is available yet for **{profile['branch']} · Sem {profile['semester']} · Sec {profile['section']}**.",
+                f"No published timetable is available yet for **{profile['branch']} · Sem {profile['semester']} · {profile['section']}**.",
                 "unavailable",
                 [],
             )
@@ -126,14 +126,14 @@ def _try_fast_path(
                     "university_records",
                     tt_refs,
                 )
-            lines = [f"**{dname}'s Classes** ({profile['branch']} · Sem {profile['semester']} · Sec {profile['section']}):"]
+            lines = [f"**{dname}'s Classes** ({profile['branch']} · Sem {profile['semester']} · {profile['section']}):"]
             for r in rows:
                 room = r.get("classroom") or "Room TBA"
                 lines.append(f"- {format_12h(r['start_time'])} – {format_12h(r['end_time'])}: **{r['subject_name']}** ({room})")
             return "\n".join(lines), "university_records", tt_refs
 
         if "timetable" in q or "schedule" in q:
-            lines = [f"**Published Timetable — {profile['branch']} · Sem {profile['semester']} · Sec {profile['section']}**"]
+            lines = [f"**Published Timetable — {profile['branch']} · Sem {profile['semester']} · {profile['section']}**"]
             for day_name in DAY_NAMES:
                 rows = tt["weekly_by_day"].get(day_name)
                 if not rows:

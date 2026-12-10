@@ -164,7 +164,7 @@ export const StudentHome: React.FC<StudentHomeProps> = ({ profile, onSignOut }) 
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 font-medium">
-                {profile.branch} · Sem {profile.semester} · Sec {profile.section} ·{' '}
+                {profile.branch} · Sem {profile.semester} · {profile.section} ·{' '}
                 <span className="font-mono">{profile.srn}</span>
               </p>
             </div>

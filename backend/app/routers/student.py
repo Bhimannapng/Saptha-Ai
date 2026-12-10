@@ -8,10 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.config import (
     BRANCH_OPTIONS,
-    SECTION_OPTIONS,
     Settings,
     canonicalize_branch,
     canonicalize_section,
+    get_sections_for_branch,
     get_settings,
     validate_and_normalize_srn,
 )
@@ -60,11 +60,12 @@ def upsert_student_profile(
             detail="Please select a valid branch from the dropdown.",
         )
 
-    section = canonicalize_section(payload.section)
-    if section not in SECTION_OPTIONS:
+    section = canonicalize_section(payload.section, branch=branch)
+    valid_sections = get_sections_for_branch(branch)
+    if section not in valid_sections:
         raise HTTPException(
             status_code=422,
-            detail=f"Please select a valid section ({', '.join(SECTION_OPTIONS)}).",
+            detail=f"Please select a valid section for {branch} ({valid_sections[0]}–{valid_sections[-1]}).",
         )
 
     srn_regex = repo.get_srn_regex(settings.srn_regex)

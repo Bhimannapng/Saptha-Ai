@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.config import (
     BRANCH_OPTIONS,
     SECTION_OPTIONS,
+    SECTIONS_BY_BRANCH,
     SEMESTER_OPTIONS,
     Settings,
     get_settings,
@@ -49,6 +50,7 @@ def get_me(
             "branches": BRANCH_OPTIONS,
             "semesters": SEMESTER_OPTIONS,
             "sections": SECTION_OPTIONS,
+            "sections_by_branch": SECTIONS_BY_BRANCH,
             "srn_regex": srn_regex,
             "srn_example": "25SUUBECS0210",
         },

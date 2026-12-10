@@ -435,7 +435,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder={
                     uploadCategory === 'timetable'
-                      ? 'e.g. CSE Sem 3 Sec A Timetable - Odd 2026'
+                      ? 'e.g. CSE Sem 3 CSE01 Timetable - Odd 2026'
                       : 'e.g. End Sem Exam Seating Dec 2026'
                   }
                   className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-[#0B2252]"
@@ -448,7 +448,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <label className="block text-xs font-medium text-slate-600 mb-1">Branch Hint (optional)</label>
                     <select
                       value={branchHint}
-                      onChange={(e) => setBranchHint(e.target.value)}
+                      onChange={(e) => {
+                        const nextBranch = e.target.value;
+                        setBranchHint(nextBranch);
+                        if (nextBranch && sectionHint) {
+                          const allowed = catalog.sections_by_branch?.[nextBranch] || [];
+                          if (!allowed.includes(sectionHint)) setSectionHint('');
+                        }
+                      }}
                       className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
                     >
                       <option value="">Auto-detect</option>
@@ -482,9 +489,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
                     >
                       <option value="">Auto-detect</option>
-                      {catalog.sections.map((s) => (
+                      {(branchHint
+                        ? catalog.sections_by_branch?.[branchHint] || []
+                        : catalog.sections
+                      ).map((s) => (
                         <option key={s} value={s}>
-                          Sec {s}
+                          {s}
                         </option>
                       ))}
                     </select>
@@ -811,7 +821,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {
                         branch: prev[0]?.branch || 'CSE',
                         semester: prev[0]?.semester || 1,
-                        section: prev[0]?.section || 'A',
+                        section: prev[0]?.section || (catalog.sections_by_branch?.[prev[0]?.branch || 'CSE']?.[0]) || 'CSE01',
                         day_of_week: 0,
                         subject_name: '',
                         start_time: '09:00',

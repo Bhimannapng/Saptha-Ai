@@ -161,7 +161,7 @@ class InMemoryRepo:
         flagged = 0
         for e in entries:
             branch = canonicalize_branch(e.get("branch")) or "UNSPECIFIED"
-            section = canonicalize_section(e.get("section")) or "A"
+            section = canonicalize_section(e.get("section"), branch=branch) or "CSE01"
             semester = int(e.get("semester") or fallback_semester)
             key = (branch, semester, section, e["day_of_week"], e["start_time"], e["end_time"], e["subject_name"].lower())
             if key in seen:
@@ -281,13 +281,14 @@ class InMemoryRepo:
         if doc_category == "timetable" and timetable_entries is not None:
             self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
             for e in timetable_entries:
+                canon_branch = canonicalize_branch(e["branch"])
                 self.timetable_entries.append(
                     {
                         **e,
                         "id": e.get("id") or str(uuid.uuid4()),
                         "version_id": version_id,
-                        "branch": canonicalize_branch(e["branch"]),
-                        "section": canonicalize_section(e["section"]),
+                        "branch": canon_branch,
+                        "section": canonicalize_section(e["section"], branch=canon_branch),
                         "is_active": False,
                     }
                 )
@@ -363,7 +364,7 @@ class InMemoryRepo:
 
     def get_active_timetable_for_student(self, branch: str, semester: int, section: str) -> list[dict[str, Any]]:
         b = canonicalize_branch(branch)
-        s = canonicalize_section(section)
+        s = canonicalize_section(section, branch=b)
         out = []
         for e in self.timetable_entries:
             if e["is_active"] and e["branch"] == b and int(e["semester"]) == semester and e["section"] == s:
@@ -420,7 +421,7 @@ class FakeAIEngine:
                     TimetableEntryExtracted(
                         branch=branch_hint or "CSE",
                         semester=semester_hint or 3,
-                        section=section_hint or "A",
+                        section=section_hint or "CSE01",
                         day_of_week=0,
                         subject_name="Data Structures",
                         subject_code="BCS301",
@@ -534,29 +535,46 @@ def test_forced_profile_setup_and_srn_validation(test_env):
     client, _repo, _ai = test_env
     headers = {"Authorization": "Bearer student1"}
 
-    # Before profile setup, student cannot ask questions
+    # Before profile setup, student cannot ask questions; catalog carries Option A sections_by_branch
     me = client.get("/api/auth/me?mode=student", headers=headers).json()
     assert me["user"]["profile_completed"] is False
+    assert me["catalog"]["sections_by_branch"]["CSE"][0] == "CSE01"
+    assert me["catalog"]["sections_by_branch"]["CSE"][24] == "CSE25"
     assert client.post("/api/student/ask", headers=headers, json={"question": "What is my next class?"}).status_code == 403
 
     # Invalid SRN rejected
     bad_srn = client.put(
         "/api/student/profile",
         headers=headers,
-        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "A", "srn": "INVALID123"},
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "CSE01", "srn": "INVALID123"},
     )
     assert bad_srn.status_code == 422
 
-    # Valid profile accepted (with space normalization + branch alias)
+    # Mismatched branch & section rejected (ECE student cannot pick CSE01; out-of-range CSE26 rejected)
+    bad_sec = client.put(
+        "/api/student/profile",
+        headers=headers,
+        json={"full_name": "Aarav Sharma", "branch": "ECE", "semester": 3, "section": "CSE01", "srn": "25SUUBECS0210"},
+    )
+    assert bad_sec.status_code == 422
+
+    bad_range = client.put(
+        "/api/student/profile",
+        headers=headers,
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "CSE26", "srn": "25SUUBECS0210"},
+    )
+    assert bad_range.status_code == 422
+
+    # Valid profile accepted (with space normalization + branch alias + section normalization)
     good = client.put(
         "/api/student/profile",
         headers=headers,
-        json={"full_name": "Aarav Sharma", "branch": "AIML", "semester": 3, "section": "a", "srn": "25suubecs0210"},
+        json={"full_name": "Aarav Sharma", "branch": "AIML", "semester": 3, "section": "cseaiml01", "srn": "25suubecs0210"},
     )
     assert good.status_code == 200
     body = good.json()
     assert body["branch"] == "CSE (AI & ML)"
-    assert body["section"] == "A"
+    assert body["section"] == "CSEAIML01"
     assert body["srn"] == "25SUUBECS0210"
 
     # Subsequent login sees completed profile
@@ -570,16 +588,16 @@ def test_admin_upload_review_publish_version_isolation_and_student_queries(test_
     s1_h = {"Authorization": "Bearer student1"}
     s2_h = {"Authorization": "Bearer student2"}
 
-    # Setup student1 (CSE Sem 3 Sec A) and student2 (CSE Sem 3 Sec B)
+    # Setup student1 (CSE Sem 3 CSE01) and student2 (CSE Sem 3 CSE02)
     client.put(
         "/api/student/profile",
         headers=s1_h,
-        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "A", "srn": "25SUUBECS0210"},
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "CSE01", "srn": "25SUUBECS0210"},
     )
     client.put(
         "/api/student/profile",
         headers=s2_h,
-        json={"full_name": "Priya Nair", "branch": "CSE", "semester": 3, "section": "B", "srn": "24SUUBEADS142"},
+        json={"full_name": "Priya Nair", "branch": "CSE", "semester": 3, "section": "CSE02", "srn": "24SUUBEADS142"},
     )
 
     # Reject spoofed/invalid file upload (.exe disguised as .pdf)
@@ -609,8 +627,8 @@ def test_admin_upload_review_publish_version_isolation_and_student_queries(test_
     up = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
-        data={"doc_category": "timetable", "title": "CSE Sem 3 Sec A Odd 2026", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "A"},
-        files={"file": ("tt_cse_3a.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"doc_category": "timetable", "title": "CSE Sem 3 CSE01 Odd 2026", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "CSE01"},
+        files={"file": ("tt_cse_01.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     assert up.status_code == 200
     doc_id = up.json()["document"]["id"]
@@ -701,14 +719,14 @@ def test_timetable_and_exam_version_replacement_does_not_mix_old_and_new(test_en
     client.put(
         "/api/student/profile",
         headers=s1_h,
-        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "A", "srn": "25SUUBECS0210"},
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "CSE01", "srn": "25SUUBECS0210"},
     )
 
     # Publish Timetable v1
     up1 = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
-        data={"doc_category": "timetable", "title": "Timetable v1", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "A"},
+        data={"doc_category": "timetable", "title": "Timetable v1", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "CSE01"},
         files={"file": ("v1.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     doc1_id = up1.json()["document"]["id"]
@@ -718,7 +736,7 @@ def test_timetable_and_exam_version_replacement_does_not_mix_old_and_new(test_en
     up2 = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
-        data={"doc_category": "timetable", "title": "Timetable v2", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "A"},
+        data={"doc_category": "timetable", "title": "Timetable v2", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "CSE01"},
         files={"file": ("v2.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     doc2_id = up2.json()["document"]["id"]
@@ -730,7 +748,7 @@ def test_timetable_and_exam_version_replacement_does_not_mix_old_and_new(test_en
                 {
                     "branch": "CSE",
                     "semester": 3,
-                    "section": "A",
+                    "section": "CSE01",
                     "day_of_week": 0,
                     "subject_name": "Operating Systems",
                     "start_time": "10:00",
@@ -744,7 +762,7 @@ def test_timetable_and_exam_version_replacement_does_not_mix_old_and_new(test_en
     client.post(f"/api/admin/documents/{doc2_id}/publish", headers=admin_h)
 
     # Only Operating Systems in Room 310 must be active; old Data Structures v1 must be deactivated!
-    active_tt = repo.get_active_timetable_for_student("CSE", 3, "A")
+    active_tt = repo.get_active_timetable_for_student("CSE", 3, "CSE01")
     assert len(active_tt) == 1
     assert active_tt[0]["subject_name"] == "Operating Systems"
     assert active_tt[0]["classroom"] == "Room 310"
