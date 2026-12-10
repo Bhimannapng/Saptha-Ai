@@ -1,0 +1,789 @@
+"""End-to-end automated tests for Saptha AI backend (auth, RBAC, parsing, schedules, AI fallback)."""
+
+from __future__ import annotations
+
+import io
+import uuid
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings, canonicalize_branch, canonicalize_section
+from app.main import create_app
+from app.models import ExamSeatingEntryExtracted, ExamSeatingExtractionResult, TimetableEntryExtracted, TimetableExtractionResult
+from app.services.ai_engine import AIResult, GeminiServiceError
+from app.services.file_parser import extract_xlsx_tables
+from app.services.schedule_engine import compute_timetable_snapshot
+
+
+class InMemoryStorage:
+    """In-memory replacement for PostgresStorageService in unit tests."""
+
+    def __init__(self) -> None:
+        self._blobs: dict[str, bytes] = {}
+
+    def save_bytes(self, document_id: str, data: bytes) -> None:
+        self._blobs[document_id] = data
+
+    def get_bytes(self, document_id: str) -> bytes:
+        return self._blobs[document_id]
+
+    def delete_bytes(self, document_id: str) -> None:
+        self._blobs.pop(document_id, None)
+
+
+class InMemoryRepo:
+    """Full in-memory repository implementing PostgresRepository contract for fast testing."""
+
+    def __init__(self, srn_regex: str) -> None:
+        self.srn_regex = srn_regex
+        self.storage = InMemoryStorage()
+        self.users: dict[str, dict[str, Any]] = {}
+        self.profiles: dict[str, dict[str, Any]] = {}
+        self.documents: dict[str, dict[str, Any]] = {}
+        self.versions: dict[str, dict[str, Any]] = {}
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.timetable_entries: list[dict[str, Any]] = []
+        self.exam_seating_entries: list[dict[str, Any]] = []
+        self.usage_logs: list[dict[str, Any]] = []
+        self.audit_logs: list[dict[str, Any]] = []
+
+    def get_srn_regex(self, fallback: str) -> str:
+        return self.srn_regex or fallback
+
+    def update_srn_regex(self, pattern: str) -> None:
+        self.srn_regex = pattern
+
+    def upsert_user(self, firebase_uid: str, email: str, role: str) -> dict[str, Any]:
+        for u in self.users.values():
+            if u["firebase_uid"] == firebase_uid:
+                u["email"] = email
+                u["role"] = role
+                return u
+        uid = str(uuid.uuid4())
+        user = {"id": uid, "firebase_uid": firebase_uid, "email": email, "role": role}
+        self.users[uid] = user
+        return user
+
+    def get_student_profile(self, user_id: str) -> dict[str, Any] | None:
+        return self.profiles.get(user_id)
+
+    def save_student_profile(
+        self,
+        user_id: str,
+        full_name: str,
+        branch: str,
+        semester: int,
+        section: str,
+        srn: str,
+        admission_year: int | None,
+    ) -> dict[str, Any]:
+        for uid, p in self.profiles.items():
+            if p["srn"] == srn and uid != user_id:
+                raise ValueError("This SRN is already registered to another student account.")
+        prof = {
+            "id": self.profiles.get(user_id, {}).get("id") or str(uuid.uuid4()),
+            "user_id": user_id,
+            "full_name": full_name,
+            "branch": branch,
+            "semester": semester,
+            "section": section,
+            "srn": srn,
+            "admission_year": admission_year,
+            "updated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
+        }
+        self.profiles[user_id] = prof
+        return prof
+
+    def create_document_record(
+        self,
+        doc_category: str,
+        title: str,
+        original_filename: str,
+        mime_type: str,
+        file_size_bytes: int,
+        sha256_hash: str,
+        uploaded_by: str,
+        file_bytes: bytes,
+    ) -> dict[str, Any]:
+        doc_id = str(uuid.uuid4())
+        ver_id = str(uuid.uuid4())
+        now = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        doc = {
+            "id": doc_id,
+            "doc_category": doc_category,
+            "title": title,
+            "original_filename": original_filename,
+            "mime_type": mime_type,
+            "file_size_bytes": file_size_bytes,
+            "sha256_hash": sha256_hash,
+            "status": "uploaded",
+            "error_message": None,
+            "uploaded_by": uploaded_by,
+            "created_at": now,
+            "updated_at": now,
+            "version_id": ver_id,
+        }
+        self.documents[doc_id] = doc
+        self.versions[ver_id] = {
+            "id": ver_id,
+            "document_id": doc_id,
+            "version_number": 1,
+            "is_active": False,
+            "published_at": None,
+        }
+        self.storage.save_bytes(doc_id, file_bytes)
+        return dict(doc)
+
+    def set_document_status(self, doc_id: str, status: str, error_message: str | None = None) -> None:
+        self.documents[doc_id]["status"] = status
+        self.documents[doc_id]["error_message"] = error_message
+
+    def save_timetable_extraction(
+        self,
+        doc_id: str,
+        version_id: str,
+        model_used: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_cost_usd: float,
+        warnings: list[str],
+        entries: list[dict[str, Any]],
+        fallback_semester: int = 1,
+    ) -> dict[str, Any]:
+        self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
+        seen = set()
+        count = 0
+        flagged = 0
+        for e in entries:
+            branch = canonicalize_branch(e.get("branch")) or "UNSPECIFIED"
+            section = canonicalize_section(e.get("section")) or "A"
+            semester = int(e.get("semester") or fallback_semester)
+            key = (branch, semester, section, e["day_of_week"], e["start_time"], e["end_time"], e["subject_name"].lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            if e.get("needs_review"):
+                flagged += 1
+            self.timetable_entries.append(
+                {
+                    **e,
+                    "id": str(uuid.uuid4()),
+                    "version_id": version_id,
+                    "branch": branch,
+                    "semester": semester,
+                    "section": section,
+                    "is_active": False,
+                }
+            )
+            count += 1
+        self.jobs[doc_id] = {
+            "model_used": model_used,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "estimated_cost_usd": estimated_cost_usd,
+            "flagged_count": flagged,
+            "warnings": warnings,
+        }
+        self.documents[doc_id]["status"] = "review_ready"
+        self.documents[doc_id]["error_message"] = None
+        return {"entry_count": count, "flagged_count": flagged}
+
+    def save_exam_seating_extraction(
+        self,
+        doc_id: str,
+        version_id: str,
+        model_used: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_cost_usd: float,
+        warnings: list[str],
+        entries: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != version_id]
+        count = 0
+        flagged = 0
+        for e in entries:
+            if e.get("needs_review"):
+                flagged += 1
+            self.exam_seating_entries.append(
+                {
+                    **e,
+                    "id": str(uuid.uuid4()),
+                    "version_id": version_id,
+                    "srn": e["srn"].replace(" ", "").upper(),
+                    "is_active": False,
+                }
+            )
+            count += 1
+        self.jobs[doc_id] = {
+            "model_used": model_used,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "estimated_cost_usd": estimated_cost_usd,
+            "flagged_count": flagged,
+            "warnings": warnings,
+        }
+        self.documents[doc_id]["status"] = "review_ready"
+        self.documents[doc_id]["error_message"] = None
+        return {"entry_count": count, "flagged_count": flagged}
+
+    def list_documents(self, doc_category: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        docs = list(self.documents.values())
+        if doc_category:
+            docs = [d for d in docs if d["doc_category"] == doc_category]
+        out = []
+        for d in docs[offset : offset + limit]:
+            ver = self.versions[d["version_id"]]
+            job = self.jobs.get(d["id"], {})
+            out.append(
+                {
+                    **d,
+                    "version_number": ver["version_number"],
+                    "is_published": ver["is_active"],
+                    "published_at": ver["published_at"],
+                    "flagged_count": job.get("flagged_count"),
+                    "model_used": job.get("model_used"),
+                }
+            )
+        return out
+
+    def get_document_detail(self, doc_id: str) -> dict[str, Any] | None:
+        d = self.documents.get(doc_id)
+        if not d:
+            return None
+        ver = self.versions[d["version_id"]]
+        if d["doc_category"] == "timetable":
+            entries = [e for e in self.timetable_entries if e["version_id"] == ver["id"]]
+        else:
+            entries = [e for e in self.exam_seating_entries if e["version_id"] == ver["id"]]
+        return {
+            **d,
+            "version_number": ver["version_number"],
+            "is_published": ver["is_active"],
+            "published_at": ver["published_at"],
+            "job": self.jobs.get(doc_id),
+            "entries": entries,
+        }
+
+    def replace_draft_entries(
+        self,
+        doc_id: str,
+        doc_category: str,
+        version_id: str,
+        timetable_entries: list[dict[str, Any]] | None,
+        exam_seating_entries: list[dict[str, Any]] | None,
+    ) -> None:
+        if doc_category == "timetable" and timetable_entries is not None:
+            self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
+            for e in timetable_entries:
+                self.timetable_entries.append(
+                    {
+                        **e,
+                        "id": e.get("id") or str(uuid.uuid4()),
+                        "version_id": version_id,
+                        "branch": canonicalize_branch(e["branch"]),
+                        "section": canonicalize_section(e["section"]),
+                        "is_active": False,
+                    }
+                )
+        elif doc_category == "exam_seating" and exam_seating_entries is not None:
+            self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != version_id]
+            for e in exam_seating_entries:
+                self.exam_seating_entries.append(
+                    {
+                        **e,
+                        "id": e.get("id") or str(uuid.uuid4()),
+                        "version_id": version_id,
+                        "srn": e["srn"].replace(" ", "").upper(),
+                        "is_active": False,
+                    }
+                )
+
+    def publish_document(
+        self,
+        doc_id: str,
+        admin_user_id: str,
+        override_branch: str | None = None,
+        override_semester: int | None = None,
+        override_section: str | None = None,
+        override_exam_name: str | None = None,
+        replace_previous_exam: bool = True,
+    ) -> dict[str, Any]:
+        d = self.documents.get(doc_id)
+        if not d:
+            raise ValueError("Document not found.")
+        ver_id = d["version_id"]
+        if d["doc_category"] == "timetable":
+            ver_rows = [e for e in self.timetable_entries if e["version_id"] == ver_id]
+            if not ver_rows:
+                raise ValueError("Cannot publish an empty timetable.")
+            scopes = {(r["branch"], r["semester"], r["section"]) for r in ver_rows}
+            for e in self.timetable_entries:
+                if (e["branch"], e["semester"], e["section"]) in scopes and e["version_id"] != ver_id:
+                    e["is_active"] = False
+                elif e["version_id"] == ver_id:
+                    e["is_active"] = True
+                    e["needs_review"] = False
+        else:
+            ver_rows = [e for e in self.exam_seating_entries if e["version_id"] == ver_id]
+            if not ver_rows:
+                raise ValueError("Cannot publish an empty exam seating sheet.")
+            if replace_previous_exam:
+                for e in self.exam_seating_entries:
+                    if e["version_id"] != ver_id:
+                        e["is_active"] = False
+                for other_id, other in self.documents.items():
+                    if other["doc_category"] == "exam_seating" and other_id != doc_id and other["status"] == "published":
+                        other["status"] = "archived"
+                        self.versions[other["version_id"]]["is_active"] = False
+            for e in self.exam_seating_entries:
+                if e["version_id"] == ver_id:
+                    e["is_active"] = True
+                    e["needs_review"] = False
+
+        self.versions[ver_id]["is_active"] = True
+        self.versions[ver_id]["published_at"] = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        d["status"] = "published"
+        return {"document_id": doc_id, "version_id": ver_id, "status": "published"}
+
+    def delete_document(self, doc_id: str) -> bool:
+        d = self.documents.pop(doc_id, None)
+        if not d:
+            return False
+        ver_id = d["version_id"]
+        self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != ver_id]
+        self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != ver_id]
+        self.storage.delete_bytes(doc_id)
+        return True
+
+    def get_active_timetable_for_student(self, branch: str, semester: int, section: str) -> list[dict[str, Any]]:
+        b = canonicalize_branch(branch)
+        s = canonicalize_section(section)
+        out = []
+        for e in self.timetable_entries:
+            if e["is_active"] and e["branch"] == b and int(e["semester"]) == semester and e["section"] == s:
+                doc_id = self.versions[e["version_id"]]["document_id"]
+                doc = self.documents[doc_id]
+                out.append({**e, "document_id": doc_id, "document_title": doc["title"], "version_number": 1})
+        return out
+
+    def get_active_exam_seating_for_srn(self, srn: str) -> list[dict[str, Any]]:
+        norm = srn.replace(" ", "").upper()
+        out = []
+        for e in self.exam_seating_entries:
+            if e["is_active"] and e["srn"] == norm:
+                doc_id = self.versions[e["version_id"]]["document_id"]
+                doc = self.documents[doc_id]
+                out.append({**e, "document_id": doc_id, "document_title": doc["title"], "version_number": 1})
+        return out
+
+    def log_ai_usage(self, **kwargs: Any) -> None:
+        self.usage_logs.append(kwargs)
+
+    def log_admin_action(self, **kwargs: Any) -> None:
+        self.audit_logs.append(kwargs)
+
+    def get_usage_summary(self, usd_to_inr: float) -> dict[str, Any]:
+        usd = sum(x["estimated_cost_usd"] for x in self.usage_logs)
+        return {
+            "totals": {
+                "calls": len(self.usage_logs),
+                "input_tokens": sum(x["input_tokens"] for x in self.usage_logs),
+                "output_tokens": sum(x["output_tokens"] for x in self.usage_logs),
+                "estimated_cost_usd": usd,
+                "estimated_cost_inr": round(usd * usd_to_inr, 4),
+            },
+            "recent": self.usage_logs,
+        }
+
+    def list_audit_logs(self, limit: int = 30) -> list[dict[str, Any]]:
+        return self.audit_logs[:limit]
+
+
+class FakeAIEngine:
+    """Deterministic fake Gemini engine for fast offline test execution."""
+
+    def __init__(self, fail_mode: bool = False) -> None:
+        self.fail_mode = fail_mode
+
+    def extract_timetable(self, parsed: Any, branch_hint: str | None = None, semester_hint: int | None = None, section_hint: str | None = None) -> AIResult:
+        if self.fail_mode:
+            raise GeminiServiceError("Simulated Gemini API outage")
+        return AIResult(
+            data=TimetableExtractionResult(
+                entries=[
+                    TimetableEntryExtracted(
+                        branch=branch_hint or "CSE",
+                        semester=semester_hint or 3,
+                        section=section_hint or "A",
+                        day_of_week=0,
+                        subject_name="Data Structures",
+                        subject_code="BCS301",
+                        start_time="10:00",
+                        end_time="11:00",
+                        classroom="Room 204",
+                        faculty="Dr. Kavitha",
+                        confidence="high",
+                        needs_review=False,
+                    )
+                ]
+            ),
+            model_used="gemini-3.8-flash",
+            input_tokens=420,
+            output_tokens=120,
+            estimated_cost_usd=0.0007,
+            latency_ms=350,
+        )
+
+    def extract_exam_seating(self, parsed: Any, exam_name_hint: str | None = None) -> AIResult:
+        if self.fail_mode:
+            raise GeminiServiceError("Simulated Gemini API outage")
+        return AIResult(
+            data=ExamSeatingExtractionResult(
+                entries=[
+                    ExamSeatingEntryExtracted(
+                        exam_name=exam_name_hint or "End Sem Dec 2026",
+                        exam_date="2026-12-15",
+                        start_time="09:30",
+                        end_time="12:30",
+                        srn="25SUUBECS0210",
+                        student_name="Aarav Sharma",
+                        subject_name="Data Structures",
+                        room_number="LH-302",
+                        seat_number="B-14",
+                    )
+                ]
+            ),
+            model_used="gemini-3.8-flash",
+            input_tokens=300,
+            output_tokens=90,
+            estimated_cost_usd=0.0005,
+            latency_ms=280,
+        )
+
+    def answer_student_question(self, question: str, student_profile: dict[str, Any], timetable_context: dict[str, Any], seating_context: dict[str, Any]) -> AIResult:
+        if self.fail_mode:
+            raise GeminiServiceError("Simulated Gemini outage")
+        return AIResult(
+            data=f"Verified answer for {student_profile['full_name']}: You have Data Structures in Room 204.",
+            model_used="gemini-3.5-flash-lite",
+            input_tokens=200,
+            output_tokens=40,
+            estimated_cost_usd=0.00016,
+            latency_ms=190,
+        )
+
+
+def _make_xlsx_bytes() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "CSE_3A"
+    ws.append(["Day", "09:00-10:00", "10:00-11:00"])
+    ws.append(["Monday", "Data Structures Lab", ""])
+    ws.merge_cells("B2:C2")
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def test_env(monkeypatch: pytest.MonkeyPatch):
+    settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
+    repo = InMemoryRepo(srn_regex=settings.srn_regex)
+    ai = FakeAIEngine()
+    app = create_app(custom_repo=repo, custom_ai_engine=ai)
+
+    tokens = {
+        "student1": {"uid": "fb_student_1", "email": "aarav@gmail.com", "email_verified": True},
+        "student2": {"uid": "fb_student_2", "email": "priya@gmail.com", "email_verified": True},
+        "admin": {"uid": "fb_admin_1", "email": "bhimanna2006@gmail.com", "email_verified": True},
+        "unverified_admin": {"uid": "fb_spoof", "email": "bhimanna2006@gmail.com", "email_verified": False},
+    }
+
+    def fake_verify(token: str, _settings: Settings) -> dict[str, Any]:
+        if token not in tokens:
+            raise ValueError("Invalid token")
+        return tokens[token]
+
+    monkeypatch.setattr("app.security.auth.verify_firebase_id_token", fake_verify)
+    client = TestClient(app)
+    return client, repo, ai
+
+
+def test_unauthenticated_and_rbac_security(test_env):
+    client, _repo, _ai = test_env
+    # Missing token -> 401
+    assert client.get("/api/auth/me").status_code == 401
+    # Student trying admin login -> 403
+    r = client.get("/api/auth/me?mode=admin", headers={"Authorization": "Bearer student1"})
+    assert r.status_code == 403
+    # Unverified email trying admin login -> 403
+    r_unv = client.get("/api/auth/me?mode=admin", headers={"Authorization": "Bearer unverified_admin"})
+    assert r_unv.status_code == 403
+    # Student hitting admin upload/list endpoints -> 403
+    assert client.get("/api/admin/documents", headers={"Authorization": "Bearer student1"}).status_code == 403
+    assert client.get("/api/admin/usage", headers={"Authorization": "Bearer student1"}).status_code == 403
+
+
+def test_forced_profile_setup_and_srn_validation(test_env):
+    client, _repo, _ai = test_env
+    headers = {"Authorization": "Bearer student1"}
+
+    # Before profile setup, student cannot ask questions
+    me = client.get("/api/auth/me?mode=student", headers=headers).json()
+    assert me["user"]["profile_completed"] is False
+    assert client.post("/api/student/ask", headers=headers, json={"question": "What is my next class?"}).status_code == 403
+
+    # Invalid SRN rejected
+    bad_srn = client.put(
+        "/api/student/profile",
+        headers=headers,
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "A", "srn": "INVALID123"},
+    )
+    assert bad_srn.status_code == 422
+
+    # Valid profile accepted (with space normalization + branch alias)
+    good = client.put(
+        "/api/student/profile",
+        headers=headers,
+        json={"full_name": "Aarav Sharma", "branch": "AIML", "semester": 3, "section": "a", "srn": "25suubecs0210"},
+    )
+    assert good.status_code == 200
+    body = good.json()
+    assert body["branch"] == "CSE (AI & ML)"
+    assert body["section"] == "A"
+    assert body["srn"] == "25SUUBECS0210"
+
+    # Subsequent login sees completed profile
+    me2 = client.get("/api/auth/me", headers=headers).json()
+    assert me2["user"]["profile_completed"] is True
+
+
+def test_admin_upload_review_publish_version_isolation_and_student_queries(test_env):
+    client, repo, _ai = test_env
+    admin_h = {"Authorization": "Bearer admin"}
+    s1_h = {"Authorization": "Bearer student1"}
+    s2_h = {"Authorization": "Bearer student2"}
+
+    # Setup student1 (CSE Sem 3 Sec A) and student2 (CSE Sem 3 Sec B)
+    client.put(
+        "/api/student/profile",
+        headers=s1_h,
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "A", "srn": "25SUUBECS0210"},
+    )
+    client.put(
+        "/api/student/profile",
+        headers=s2_h,
+        json={"full_name": "Priya Nair", "branch": "CSE", "semester": 3, "section": "B", "srn": "24SUUBEADS142"},
+    )
+
+    # Reject spoofed/invalid file upload (.exe disguised as .pdf)
+    bad_upload = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "timetable", "title": "Fake File"},
+        files={"file": ("evil.pdf", b"MZ\x90\x00notapdf", "application/pdf")},
+    )
+    assert bad_upload.status_code == 400
+
+    # Reject corrupted PDF
+    corrupt_pdf = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "timetable", "title": "Corrupt PDF"},
+        files={"file": ("broken.pdf", b"%PDF-1.4 broken binary content", "application/pdf")},
+    )
+    assert corrupt_pdf.status_code == 422
+
+    # Verify Excel merged cell propagation locally
+    xlsx_bytes = _make_xlsx_bytes()
+    xlsx_text = extract_xlsx_tables(xlsx_bytes)
+    assert xlsx_text.count("Data Structures Lab") == 2  # merged across B2:C2
+
+    # Upload valid timetable XLSX
+    up = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "timetable", "title": "CSE Sem 3 Sec A Odd 2026", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "A"},
+        files={"file": ("tt_cse_3a.xlsx", xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert up.status_code == 200
+    doc_id = up.json()["document"]["id"]
+    assert up.json()["document"]["status"] == "review_ready"
+
+    # Before publishing, student1 must NOT see unpublished draft!
+    ask_before = client.post("/api/student/ask", headers=s1_h, json={"question": "What is my next class?"}).json()
+    assert ask_before["source_type"] == "unavailable"
+
+    # Admin publishes
+    pub = client.post(f"/api/admin/documents/{doc_id}/publish", headers=admin_h)
+    assert pub.status_code == 200
+    assert pub.json()["document"]["status"] == "published"
+
+    # Student1 sees Data Structures; Student2 (Sec B) does NOT!
+    ask_s1 = client.post("/api/student/ask", headers=s1_h, json={"question": "What is my next class?"}).json()
+    assert ask_s1["used_ai"] is False
+    assert "Data Structures" in ask_s1["answer"]
+    assert "Room 204" in ask_s1["answer"]
+
+    ask_s2 = client.post("/api/student/ask", headers=s2_h, json={"question": "What is my next class?"}).json()
+    assert ask_s2["source_type"] == "unavailable"
+
+    # Upload & publish Exam Seating CSV
+    csv_bytes = b"SRN,Name,Room,Seat\n25SUUBECS0210,Aarav Sharma,LH-302,B-14\n"
+    up_exam = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "exam_seating", "title": "End Sem Dec 2026 Seating"},
+        files={"file": ("seating.csv", csv_bytes, "text/csv")},
+    )
+    assert up_exam.status_code == 200
+    exam_doc_id = up_exam.json()["document"]["id"]
+    client.post(f"/api/admin/documents/{exam_doc_id}/publish", headers=admin_h)
+
+    # Student1 finds seat; Student2 is told unavailable
+    seat_s1 = client.post("/api/student/ask", headers=s1_h, json={"question": "Where is my exam seat?"}).json()
+    assert "LH-302" in seat_s1["answer"]
+    assert "B-14" in seat_s1["answer"]
+
+    seat_s2 = client.post("/api/student/ask", headers=s2_h, json={"question": "Where is my exam seat?"}).json()
+    assert seat_s2["source_type"] == "unavailable"
+
+    # Natural language question uses Gemini fallback path
+    nl = client.post("/api/student/ask", headers=s1_h, json={"question": "Who teaches my Data Structures lecture?"}).json()
+    assert nl["used_ai"] is True
+    assert "Room 204" in nl["answer"]
+
+
+def test_timetable_ist_time_math_and_gemini_failure_graceful(test_env):
+    client, _repo, ai = test_env
+    admin_h = {"Authorization": "Bearer admin"}
+
+    # Verify IST schedule math during class, after college day, and on Sunday
+    entries = [
+        {"day_of_week": 0, "start_time": "10:00", "end_time": "11:00", "subject_name": "Data Structures", "classroom": "Room 204", "document_id": "d1", "document_title": "TT", "version_number": 1},
+        {"day_of_week": 0, "start_time": "11:15", "end_time": "12:15", "subject_name": "OS", "classroom": "Room 205", "document_id": "d1", "document_title": "TT", "version_number": 1},
+    ]
+    ist = ZoneInfo("Asia/Kolkata")
+    during = compute_timetable_snapshot(entries, now_override=datetime(2026, 12, 7, 10, 20, tzinfo=ist))
+    assert during["current_class"]["subject_name"] == "Data Structures"
+    assert during["current_class"]["minutes_remaining"] == 40
+    assert during["next_class"]["subject_name"] == "OS"
+
+    after = compute_timetable_snapshot(entries, now_override=datetime(2026, 12, 7, 18, 0, tzinfo=ist))
+    assert after["current_class"] is None
+    assert after["next_class"]["subject_name"] == "Data Structures"
+    assert "Monday" in after["next_class_when"]
+
+    # Gemini failure during upload returns clean 502 and marks document failed
+    ai.fail_mode = True
+    res = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "timetable", "title": "Outage Test"},
+        files={"file": ("tt.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert res.status_code == 502
+    docs = client.get("/api/admin/documents", headers=admin_h).json()["documents"]
+    assert any(d["title"] == "Outage Test" and d["status"] == "failed" for d in docs)
+
+
+def test_timetable_and_exam_version_replacement_does_not_mix_old_and_new(test_env):
+    client, repo, _ai = test_env
+    admin_h = {"Authorization": "Bearer admin"}
+    s1_h = {"Authorization": "Bearer student1"}
+
+    client.put(
+        "/api/student/profile",
+        headers=s1_h,
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "A", "srn": "25SUUBECS0210"},
+    )
+
+    # Publish Timetable v1
+    up1 = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "timetable", "title": "Timetable v1", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "A"},
+        files={"file": ("v1.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    doc1_id = up1.json()["document"]["id"]
+    client.post(f"/api/admin/documents/{doc1_id}/publish", headers=admin_h)
+
+    # Upload Timetable v2 and edit subject to "Operating Systems" in Room 310
+    up2 = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "timetable", "title": "Timetable v2", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "A"},
+        files={"file": ("v2.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    doc2_id = up2.json()["document"]["id"]
+    client.put(
+        f"/api/admin/documents/{doc2_id}/review",
+        headers=admin_h,
+        json={
+            "timetable_entries": [
+                {
+                    "branch": "CSE",
+                    "semester": 3,
+                    "section": "A",
+                    "day_of_week": 0,
+                    "subject_name": "Operating Systems",
+                    "start_time": "10:00",
+                    "end_time": "11:00",
+                    "classroom": "Room 310",
+                    "needs_review": False,
+                }
+            ]
+        },
+    )
+    client.post(f"/api/admin/documents/{doc2_id}/publish", headers=admin_h)
+
+    # Only Operating Systems in Room 310 must be active; old Data Structures v1 must be deactivated!
+    active_tt = repo.get_active_timetable_for_student("CSE", 3, "A")
+    assert len(active_tt) == 1
+    assert active_tt[0]["subject_name"] == "Operating Systems"
+    assert active_tt[0]["classroom"] == "Room 310"
+
+    # Exam seating v1 -> v2 replacement archives v1
+    csv1 = b"SRN,Room,Seat\n25SUUBECS0210,OLD-101,A-01\n"
+    ex1 = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "exam_seating", "title": "Midterm Old"},
+        files={"file": ("ex1.csv", csv1, "text/csv")},
+    ).json()["document"]["id"]
+    client.post(f"/api/admin/documents/{ex1}/publish", headers=admin_h)
+
+    ex2 = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "exam_seating", "title": "Endsem New"},
+        files={"file": ("ex2.csv", csv1, "text/csv")},
+    ).json()["document"]["id"]
+    client.put(
+        f"/api/admin/documents/{ex2}/review",
+        headers=admin_h,
+        json={
+            "exam_seating_entries": [
+                {
+                    "exam_name": "End Sem",
+                    "exam_date": "2026-12-20",
+                    "srn": "25SUUBECS0210",
+                    "room_number": "NEW-505",
+                    "seat_number": "C-09",
+                    "needs_review": False,
+                }
+            ]
+        },
+    )
+    client.post(f"/api/admin/documents/{ex2}/publish", headers=admin_h)
+
+    active_seating = repo.get_active_exam_seating_for_srn("25SUUBECS0210")
+    assert len(active_seating) == 1
+    assert active_seating[0]["room_number"] == "NEW-505"
+

@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: saptha-ai-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.7
+      - key: FIREBASE_PROJECT_ID
+        value: saptha-ai-snpsu
+      - key: ADMIN_EMAIL_ALLOWLIST
+        value: bhimanna2006@gmail.com
+      - key: APP_TIMEZONE
+        value: Asia/Kolkata
+      - key: GEMINI_EXTRACTION_MODEL
+        value: gemini-3.8-flash
+      - key: GEMINI_CHAT_MODEL
+        value: gemini-3.5-flash-lite
+      - key: MAX_UPLOAD_MB
+        value: "10"
+      - key: ALLOWED_ORIGINS
+        value: https://saptha-ai-snpsu.web.app,https://saptha-ai-snpsu.firebaseapp.com,http://localhost:5173
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
