@@ -257,7 +257,7 @@ export const ProfileSetupScreen: React.FC<ProfileSetupScreenProps> = ({
                 className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-sm font-mono uppercase tracking-wide text-slate-900 outline-none transition focus:border-[#0B2252] focus:bg-white focus:ring-2 focus:ring-[#0B2252]/10"
               />
               <p className="mt-1.5 text-xs text-slate-400">
-                Enter your official SNPSU SRN carefully. Used directly to look up your exam seating.
+                Enter your official SNPSU SRN carefully to link your academic profile.
               </p>
             </div>
 

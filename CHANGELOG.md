@@ -8,6 +8,7 @@ All notable changes to **Saptha AI** are documented in this file.
 - Enhanced `canonicalize_section` to normalize timetable variations (such as `cse-1`, `civil002` → `CIVIL02`, or numeric `01` paired with branch `CSE` → `CSE01`) and enforce branch-to-section validation in `PUT /api/student/profile`.
 - Updated `ProfileSetupScreen`, `AdminDashboard`, and `StudentHome` UI for dynamic branch-linked section selection.
 - Added `ConnectionPool.check_connection` + `min_size=0` / `max_idle=240s` in `db.py` so stale TCP sockets after Neon scale-to-zero auto-reconnect cleanly on the first request.
+- Updated SRN helper copy on `ProfileSetupScreen` to reflect general academic profile linking rather than only exam seating.
 
 ## [0.2.1] - 2026-12-10
 ### Added
