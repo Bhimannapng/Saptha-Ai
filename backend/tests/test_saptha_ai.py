@@ -14,8 +14,16 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings, canonicalize_branch, canonicalize_section
 from app.main import create_app
-from app.models import ExamSeatingEntryExtracted, ExamSeatingExtractionResult, TimetableEntryExtracted, TimetableExtractionResult
+from app.models import (
+    ExamSeatingEntryExtracted,
+    ExamSeatingExtractionResult,
+    TimetableEntryExtracted,
+    TimetableExtractionResult,
+    UniversalDocumentAnalysis,
+    UniversalRecordExtracted,
+)
 from app.services.ai_engine import AIResult, GeminiServiceError
+from app.services.chat_service import clear_qa_cache
 from app.services.file_parser import extract_xlsx_tables
 from app.services.schedule_engine import compute_timetable_snapshot
 
@@ -49,8 +57,16 @@ class InMemoryRepo:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.timetable_entries: list[dict[str, Any]] = []
         self.exam_seating_entries: list[dict[str, Any]] = []
+        self.universal_records: list[dict[str, Any]] = []
+        self.document_chunks: list[dict[str, Any]] = []
         self.usage_logs: list[dict[str, Any]] = []
         self.audit_logs: list[dict[str, Any]] = []
+
+    def find_duplicate_document_by_hash(self, sha256_hash: str) -> dict[str, Any] | None:
+        for d in self.documents.values():
+            if d["sha256_hash"] == sha256_hash and d["status"] in ("review_ready", "published"):
+                return dict(d)
+        return None
 
     def get_srn_regex(self, fallback: str) -> str:
         return self.srn_regex or fallback
@@ -109,6 +125,7 @@ class InMemoryRepo:
         sha256_hash: str,
         uploaded_by: str,
         file_bytes: bytes,
+        file_format: str | None = None,
     ) -> dict[str, Any]:
         doc_id = str(uuid.uuid4())
         ver_id = str(uuid.uuid4())
@@ -119,6 +136,9 @@ class InMemoryRepo:
             "title": title,
             "original_filename": original_filename,
             "mime_type": mime_type,
+            "file_format": file_format,
+            "summary_text": None,
+            "classification_confidence": "high",
             "file_size_bytes": file_size_bytes,
             "sha256_hash": sha256_hash,
             "status": "uploaded",
@@ -143,6 +163,34 @@ class InMemoryRepo:
         self.documents[doc_id]["status"] = status
         self.documents[doc_id]["error_message"] = error_message
 
+    def update_document_classification(
+        self,
+        doc_id: str,
+        doc_category: str,
+        confidence: str = "high",
+        summary_text: str | None = None,
+    ) -> None:
+        self.documents[doc_id]["doc_category"] = doc_category
+        self.documents[doc_id]["classification_confidence"] = confidence
+        if summary_text is not None:
+            self.documents[doc_id]["summary_text"] = summary_text
+
+    def _save_chunks(self, doc_id: str, version_id: str, chunks: list[dict[str, Any]] | None) -> int:
+        self.document_chunks = [c for c in self.document_chunks if c["version_id"] != version_id]
+        for idx, c in enumerate(chunks or []):
+            if (c.get("chunk_text") or "").strip():
+                self.document_chunks.append(
+                    {
+                        **c,
+                        "id": str(uuid.uuid4()),
+                        "document_id": doc_id,
+                        "version_id": version_id,
+                        "chunk_index": int(c.get("chunk_index", idx)),
+                        "is_active": False,
+                    }
+                )
+        return len([c for c in self.document_chunks if c["version_id"] == version_id])
+
     def save_timetable_extraction(
         self,
         doc_id: str,
@@ -154,6 +202,8 @@ class InMemoryRepo:
         warnings: list[str],
         entries: list[dict[str, Any]],
         fallback_semester: int = 1,
+        chunks: list[dict[str, Any]] | None = None,
+        summary_text: str | None = None,
     ) -> dict[str, Any]:
         self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
         seen = set()
@@ -181,6 +231,7 @@ class InMemoryRepo:
                 }
             )
             count += 1
+        c_cnt = self._save_chunks(doc_id, version_id, chunks)
         self.jobs[doc_id] = {
             "model_used": model_used,
             "input_tokens": input_tokens,
@@ -191,7 +242,9 @@ class InMemoryRepo:
         }
         self.documents[doc_id]["status"] = "review_ready"
         self.documents[doc_id]["error_message"] = None
-        return {"entry_count": count, "flagged_count": flagged}
+        if summary_text:
+            self.documents[doc_id]["summary_text"] = summary_text
+        return {"entry_count": count, "flagged_count": flagged, "chunk_count": c_cnt}
 
     def save_exam_seating_extraction(
         self,
@@ -203,6 +256,8 @@ class InMemoryRepo:
         estimated_cost_usd: float,
         warnings: list[str],
         entries: list[dict[str, Any]],
+        chunks: list[dict[str, Any]] | None = None,
+        summary_text: str | None = None,
     ) -> dict[str, Any]:
         self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != version_id]
         count = 0
@@ -220,6 +275,7 @@ class InMemoryRepo:
                 }
             )
             count += 1
+        c_cnt = self._save_chunks(doc_id, version_id, chunks)
         self.jobs[doc_id] = {
             "model_used": model_used,
             "input_tokens": input_tokens,
@@ -230,7 +286,58 @@ class InMemoryRepo:
         }
         self.documents[doc_id]["status"] = "review_ready"
         self.documents[doc_id]["error_message"] = None
-        return {"entry_count": count, "flagged_count": flagged}
+        if summary_text:
+            self.documents[doc_id]["summary_text"] = summary_text
+        return {"entry_count": count, "flagged_count": flagged, "chunk_count": c_cnt}
+
+    def save_universal_extraction(
+        self,
+        doc_id: str,
+        version_id: str,
+        doc_category: str,
+        classification_confidence: str,
+        summary_text: str,
+        model_used: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_cost_usd: float,
+        warnings: list[str],
+        records: list[dict[str, Any]],
+        chunks: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        self.universal_records = [r for r in self.universal_records if r["version_id"] != version_id]
+        flagged = 0
+        for r in records:
+            if r.get("needs_review"):
+                flagged += 1
+            self.universal_records.append(
+                {
+                    **r,
+                    "id": str(uuid.uuid4()),
+                    "version_id": version_id,
+                    "doc_category": doc_category,
+                    "is_active": False,
+                }
+            )
+        c_cnt = self._save_chunks(doc_id, version_id, chunks)
+        self.jobs[doc_id] = {
+            "model_used": model_used,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "estimated_cost_usd": estimated_cost_usd,
+            "flagged_count": flagged,
+            "warnings": warnings,
+        }
+        self.documents[doc_id].update(
+            {
+                "doc_category": doc_category,
+                "classification_confidence": classification_confidence,
+                "summary_text": summary_text,
+                "status": "review_ready",
+                "error_message": None,
+            }
+        )
+        return {"entry_count": len(records), "chunk_count": c_cnt, "flagged_count": flagged}
 
     def list_documents(self, doc_category: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         docs = list(self.documents.values())
@@ -259,8 +366,14 @@ class InMemoryRepo:
         ver = self.versions[d["version_id"]]
         if d["doc_category"] == "timetable":
             entries = [e for e in self.timetable_entries if e["version_id"] == ver["id"]]
-        else:
+            urecs = []
+        elif d["doc_category"] == "exam_seating":
             entries = [e for e in self.exam_seating_entries if e["version_id"] == ver["id"]]
+            urecs = []
+        else:
+            entries = []
+            urecs = [r for r in self.universal_records if r["version_id"] == ver["id"]]
+        chunks = [c for c in self.document_chunks if c["version_id"] == ver["id"]]
         return {
             **d,
             "version_number": ver["version_number"],
@@ -268,6 +381,8 @@ class InMemoryRepo:
             "published_at": ver["published_at"],
             "job": self.jobs.get(doc_id),
             "entries": entries,
+            "universal_records": urecs,
+            "chunks": chunks,
         }
 
     def replace_draft_entries(
@@ -277,8 +392,13 @@ class InMemoryRepo:
         version_id: str,
         timetable_entries: list[dict[str, Any]] | None,
         exam_seating_entries: list[dict[str, Any]] | None,
+        universal_records: list[dict[str, Any]] | None = None,
+        new_doc_category: str | None = None,
     ) -> None:
-        if doc_category == "timetable" and timetable_entries is not None:
+        effective = new_doc_category or doc_category
+        if new_doc_category:
+            self.documents[doc_id]["doc_category"] = new_doc_category
+        if effective == "timetable" and timetable_entries is not None:
             self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
             for e in timetable_entries:
                 canon_branch = canonicalize_branch(e["branch"])
@@ -292,7 +412,7 @@ class InMemoryRepo:
                         "is_active": False,
                     }
                 )
-        elif doc_category == "exam_seating" and exam_seating_entries is not None:
+        elif effective == "exam_seating" and exam_seating_entries is not None:
             self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != version_id]
             for e in exam_seating_entries:
                 self.exam_seating_entries.append(
@@ -304,6 +424,12 @@ class InMemoryRepo:
                         "is_active": False,
                     }
                 )
+        elif universal_records is not None:
+            self.universal_records = [r for r in self.universal_records if r["version_id"] != version_id]
+            for r in universal_records:
+                self.universal_records.append(
+                    {**r, "id": r.get("id") or str(uuid.uuid4()), "version_id": version_id, "is_active": False}
+                )
 
     def publish_document(
         self,
@@ -314,12 +440,15 @@ class InMemoryRepo:
         override_section: str | None = None,
         override_exam_name: str | None = None,
         replace_previous_exam: bool = True,
+        override_category: str | None = None,
     ) -> dict[str, Any]:
         d = self.documents.get(doc_id)
         if not d:
             raise ValueError("Document not found.")
         ver_id = d["version_id"]
-        if d["doc_category"] == "timetable":
+        doc_category = override_category or d["doc_category"]
+        d["doc_category"] = doc_category
+        if doc_category == "timetable":
             ver_rows = [e for e in self.timetable_entries if e["version_id"] == ver_id]
             if not ver_rows:
                 raise ValueError("Cannot publish an empty timetable.")
@@ -330,7 +459,7 @@ class InMemoryRepo:
                 elif e["version_id"] == ver_id:
                     e["is_active"] = True
                     e["needs_review"] = False
-        else:
+        elif doc_category == "exam_seating":
             ver_rows = [e for e in self.exam_seating_entries if e["version_id"] == ver_id]
             if not ver_rows:
                 raise ValueError("Cannot publish an empty exam seating sheet.")
@@ -346,6 +475,13 @@ class InMemoryRepo:
                 if e["version_id"] == ver_id:
                     e["is_active"] = True
                     e["needs_review"] = False
+        else:
+            for r in self.universal_records:
+                if r["version_id"] == ver_id:
+                    r["is_active"] = True
+        for c in self.document_chunks:
+            if c["version_id"] == ver_id:
+                c["is_active"] = True
 
         self.versions[ver_id]["is_active"] = True
         self.versions[ver_id]["published_at"] = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
@@ -359,8 +495,26 @@ class InMemoryRepo:
         ver_id = d["version_id"]
         self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != ver_id]
         self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != ver_id]
+        self.universal_records = [r for r in self.universal_records if r["version_id"] != ver_id]
+        self.document_chunks = [c for c in self.document_chunks if c["version_id"] != ver_id]
         self.storage.delete_bytes(doc_id)
         return True
+
+    def search_universal_context(self, query: str, branch: str, semester: int, section: str) -> dict[str, Any]:
+        tokens = [t.lower() for t in query.split() if len(t) >= 3]
+        matched_chunks = []
+        sources: list[dict[str, Any]] = []
+        for c in self.document_chunks:
+            if not c.get("is_active"):
+                continue
+            txt_low = (c["chunk_text"] + " " + (c.get("heading") or "")).lower()
+            if any(t in txt_low for t in tokens):
+                doc = self.documents.get(c["document_id"], {})
+                loc = f"Page {c['source_page']}" if c.get("source_page") else (f"Slide {c['source_slide']}" if c.get("source_slide") else None)
+                matched_chunks.append({"document_title": doc.get("title", "Doc"), "source_location": loc, "text": c["chunk_text"]})
+                sources.append({"document_id": c["document_id"], "title": doc.get("title", "Doc"), "doc_category": doc.get("doc_category", "unclassified"), "version_number": 1, "source_location": loc})
+        matched_records = [r for r in self.universal_records if r.get("is_active")]
+        return {"records": matched_records, "chunks": matched_chunks, "sources": sources, "conflicts": []}
 
     def get_active_timetable_for_student(self, branch: str, semester: int, section: str) -> list[dict[str, Any]]:
         b = canonicalize_branch(branch)
@@ -467,7 +621,48 @@ class FakeAIEngine:
             latency_ms=280,
         )
 
-    def answer_student_question(self, question: str, student_profile: dict[str, Any], timetable_context: dict[str, Any], seating_context: dict[str, Any]) -> AIResult:
+    def ocr_image_or_pdf(self, data: bytes, mime_type: str, filename: str) -> AIResult:
+        if self.fail_mode:
+            raise GeminiServiceError("Simulated Gemini OCR outage")
+        return AIResult(
+            data=f"OCR Extracted Notice from {filename}: Holiday on 2026-12-25.",
+            model_used="gemini-3.5-flash-lite",
+            input_tokens=150,
+            output_tokens=30,
+            estimated_cost_usd=0.0001,
+            latency_ms=200,
+        )
+
+    def classify_and_structure_document(self, filename: str, title: str, text_preview: str, hint_category: str | None = None) -> AIResult:
+        if self.fail_mode:
+            raise GeminiServiceError("Simulated Gemini classification outage")
+        return AIResult(
+            data=UniversalDocumentAnalysis(
+                detected_category=hint_category if hint_category and hint_category != "auto" else "university_notice",  # type: ignore[arg-type]
+                subject_and_purpose=f"Structured summary of {title}",
+                records=[
+                    UniversalRecordExtracted(
+                        record_type="notice",
+                        title=title,
+                        summary_text=text_preview[:180],
+                    )
+                ],
+            ),
+            model_used="gemini-3.5-flash-lite",
+            input_tokens=200,
+            output_tokens=60,
+            estimated_cost_usd=0.0002,
+            latency_ms=220,
+        )
+
+    def answer_student_question(
+        self,
+        question: str,
+        student_profile: dict[str, Any],
+        timetable_context: dict[str, Any],
+        seating_context: dict[str, Any],
+        universal_context: dict[str, Any] | None = None,
+    ) -> AIResult:
         if self.fail_mode:
             raise GeminiServiceError("Simulated Gemini outage")
         return AIResult(
@@ -485,7 +680,7 @@ def _make_xlsx_bytes() -> bytes:
     ws = wb.active
     ws.title = "CSE_3A"
     ws.append(["Day", "09:00-10:00", "10:00-11:00"])
-    ws.append(["Monday", "Data Structures Lab", ""])
+    ws.append(["Monday", "Data Structures Lab(Room 204)", ""])
     ws.merge_cells("B2:C2")
     buf = io.BytesIO()
     wb.save(buf)
@@ -494,6 +689,7 @@ def _make_xlsx_bytes() -> bytes:
 
 @pytest.fixture
 def test_env(monkeypatch: pytest.MonkeyPatch):
+    clear_qa_cache()
     settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
     repo = InMemoryRepo(srn_regex=settings.srn_regex)
     ai = FakeAIEngine()
@@ -550,7 +746,7 @@ def test_forced_profile_setup_and_srn_validation(test_env):
     )
     assert bad_srn.status_code == 422
 
-    # Mismatched branch & section rejected (ECE student cannot pick CSE01; out-of-range CSE26 rejected)
+    # Mismatched branch & section rejected (ECE student cannot pick CSE01; out-of-range CSE36 rejected)
     bad_sec = client.put(
         "/api/student/profile",
         headers=headers,
@@ -561,7 +757,7 @@ def test_forced_profile_setup_and_srn_validation(test_env):
     bad_range = client.put(
         "/api/student/profile",
         headers=headers,
-        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "CSE26", "srn": "25SUUBECS0210"},
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "CSE36", "srn": "25SUUBECS0210"},
     )
     assert bad_range.status_code == 422
 
@@ -698,13 +894,18 @@ def test_timetable_ist_time_math_and_gemini_failure_graceful(test_env):
     assert after["next_class"]["subject_name"] == "Data Structures"
     assert "Monday" in after["next_class_when"]
 
-    # Gemini failure during upload returns clean 502 and marks document failed
+    # Gemini failure during PDF timetable upload returns clean 502 and marks document failed
     ai.fail_mode = True
+    from pypdf import PdfWriter
+    pdf_buf = io.BytesIO()
+    pw = PdfWriter()
+    pw.add_blank_page(width=200, height=200)
+    pw.write(pdf_buf)
     res = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
         data={"doc_category": "timetable", "title": "Outage Test"},
-        files={"file": ("tt.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        files={"file": ("tt.pdf", pdf_buf.getvalue(), "application/pdf")},
     )
     assert res.status_code == 502
     docs = client.get("/api/admin/documents", headers=admin_h).json()["documents"]
@@ -732,11 +933,11 @@ def test_timetable_and_exam_version_replacement_does_not_mix_old_and_new(test_en
     doc1_id = up1.json()["document"]["id"]
     client.post(f"/api/admin/documents/{doc1_id}/publish", headers=admin_h)
 
-    # Upload Timetable v2 and edit subject to "Operating Systems" in Room 310
+    # Upload Timetable v2 (distinct bytes to test version update) and edit subject to "Operating Systems" in Room 310
     up2 = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
-        data={"doc_category": "timetable", "title": "Timetable v2", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "CSE01"},
+        data={"doc_category": "timetable", "title": "Timetable v2", "branch_hint": "CSE", "semester_hint": "3", "section_hint": "CSE01", "allow_duplicate": "true"},
         files={"file": ("v2.xlsx", _make_xlsx_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     doc2_id = up2.json()["document"]["id"]
@@ -780,7 +981,7 @@ def test_timetable_and_exam_version_replacement_does_not_mix_old_and_new(test_en
     ex2 = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
-        data={"doc_category": "exam_seating", "title": "Endsem New"},
+        data={"doc_category": "exam_seating", "title": "Endsem New", "allow_duplicate": "true"},
         files={"file": ("ex2.csv", csv1, "text/csv")},
     ).json()["document"]["id"]
     client.put(

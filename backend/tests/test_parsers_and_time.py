@@ -29,14 +29,16 @@ def test_branch_and_section_canonicalization() -> None:
     assert canonicalize_branch("CSE - AI & DS") == "CSE (AI & DS)"
     assert canonicalize_branch("cse") == "CSE"
 
-    assert len(get_sections_for_branch("CSE")) == 25
+    assert len(get_sections_for_branch("CSE")) == 35
     assert get_sections_for_branch("CSE")[0] == "CSE01"
-    assert get_sections_for_branch("CSE")[-1] == "CSE25"
+    assert get_sections_for_branch("CSE")[29] == "CSE30"
+    assert get_sections_for_branch("CSE")[-1] == "CSE35"
     assert get_sections_for_branch("CSE (AI)")[0] == "CSEAI01"
     assert get_sections_for_branch("CE")[1] == "CIVIL02"
     assert len(SECTIONS_BY_BRANCH) == 13
 
     assert canonicalize_section("cse01") == "CSE01"
+    assert canonicalize_section("3CSE04", branch="CSE") == "CSE04"
     assert canonicalize_section("cse-2") == "CSE02"
     assert canonicalize_section("01", branch="CSE") == "CSE01"
     assert canonicalize_section("civil002", branch="CE") == "CIVIL02"
@@ -89,10 +91,11 @@ def test_real_pdf_inspection_and_corrupt_handling() -> None:
     writer.write(buf)
     pdf_bytes = buf.getvalue()
 
-    text, page_count, is_scanned = inspect_pdf_document(pdf_bytes)
+    text, chunks, page_count, is_scanned = inspect_pdf_document(pdf_bytes)
     assert page_count == 1
     assert is_scanned is True  # blank page has < 40 chars text
     assert text == ""
+    assert chunks == []
 
     with pytest.raises(DocumentParseError):
         inspect_pdf_document(b"%PDF-1.4 invalid corrupt body")

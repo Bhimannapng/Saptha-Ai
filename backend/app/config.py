@@ -29,8 +29,25 @@ BRANCH_OPTIONS: list[dict[str, str]] = [
     {"code": "M.Tech", "label": "Master of Technology (M.Tech)", "section_prefix": "MTECH"},
 ]
 
-MAX_SECTIONS_PER_BRANCH: int = 25
+MAX_SECTIONS_PER_BRANCH: int = 35
 SEMESTER_OPTIONS: list[int] = [1, 2, 3, 4, 5, 6, 7, 8]
+
+UNIVERSAL_DOC_CATEGORIES: list[dict[str, str]] = [
+    {"code": "timetable", "label": "Class Timetable"},
+    {"code": "exam_seating", "label": "Exam Seating"},
+    {"code": "exam_timetable", "label": "Exam Timetable"},
+    {"code": "academic_calendar", "label": "Academic Calendar"},
+    {"code": "university_notice", "label": "University Notice"},
+    {"code": "circular", "label": "Student Circular"},
+    {"code": "subject_notes", "label": "Subject Notes"},
+    {"code": "question_bank", "label": "Question Bank"},
+    {"code": "assignment", "label": "Assignment"},
+    {"code": "syllabus", "label": "Syllabus"},
+    {"code": "attendance", "label": "Attendance Document"},
+    {"code": "faculty_info", "label": "Faculty Information"},
+    {"code": "rules", "label": "University Rules & Regulations"},
+    {"code": "unclassified", "label": "Unclassified Document"},
+]
 
 BRANCH_SECTION_PREFIXES: dict[str, str] = {
     b["code"]: b["section_prefix"] for b in BRANCH_OPTIONS
@@ -106,8 +123,10 @@ class Settings(BaseSettings):
     database_url: str = ""
     gemini_api_key: str = ""
     gemini_use_vertexai: bool = False
-    gemini_extraction_model: str = "gemini-3.8-flash"
+    gemini_extraction_model: str = "gemini-3.5-flash-lite"
     gemini_chat_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_models: str = "gemini-3.7-flash,gemini-3.6-flash,gemini-3.1-flash-lite"
+    gemini_timeout_ms: int = 20000
     firebase_project_id: str = "saptha-ai-snpsu"
     firebase_service_account_json: str = ""
     admin_email_allowlist: str = "bhimanna2006@gmail.com"
@@ -168,17 +187,19 @@ def canonicalize_branch(raw: str | None) -> str:
 
 
 def get_sections_for_branch(branch: str | None) -> list[str]:
-    """Return valid section codes (01-25) for a canonical branch."""
+    """Return valid section codes (01-35) for a canonical branch."""
     canonical = canonicalize_branch(branch)
     return SECTIONS_BY_BRANCH.get(canonical, [])
 
 
 def canonicalize_section(raw: str | None, branch: str | None = None) -> str:
-    """Normalize section strings such as 'cse-1', 'civil002', or '01' (with branch) into e.g. 'CSE01' or 'CIVIL02'."""
+    """Normalize section strings such as '3CSE04', 'cse-1', 'civil002', or '01' into e.g. 'CSE04' or 'CIVIL02'."""
     if not raw:
         return ""
     cleaned = re.sub(r"^(sec(tion)?[\s.:_-]*)", "", raw.strip(), flags=re.IGNORECASE)
     compact = re.sub(r"[\s._-]+", "", cleaned).upper()
+    # Strip optional leading semester digit on SNPSU codes like 3CSE04 -> CSE04 or 5AIML01 -> AIML01
+    compact = re.sub(r"^[1-8](?=[A-Z]{2,})", "", compact)
 
     # Pure numeric section (e.g. '1' or '02') paired with a known branch -> prefix + 2-digit number.
     if compact.isdigit() and branch:

@@ -2,15 +2,20 @@ import { getFreshIdToken } from './firebase';
 import type {
   AskResponse,
   AuthMeResponse,
+  DocCategory,
   DocumentDetail,
   DocumentSummary,
   ExamSeatingEntry,
   StudentProfile,
   TimetableEntry,
+  UniversalRecordEntry,
   UsageSummary,
 } from '../types';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '');
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+const UPLOAD_TIMEOUT_MS = 95_000;
 
 export class ApiError extends Error {
   status: number;
@@ -20,10 +25,26 @@ export class ApiError extends Error {
   }
 }
 
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(504, 'Request timed out. The server took too long to respond — please click Retry.');
+    }
+    throw new ApiError(0, 'Network error. Unable to reach Saptha AI server — please check your internet and retry.');
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
-  onSlow?: (slow: boolean) => void
+  onSlow?: (slow: boolean) => void,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
 ): Promise<T> {
   const slowTimer = onSlow
     ? window.setTimeout(() => onSlow(true), 3500)
@@ -37,13 +58,13 @@ async function apiRequest<T>(
       headers.set('Content-Type', 'application/json');
     }
 
-    const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+    const res = await fetchWithTimeout(`${API_BASE}${path}`, { ...options, headers }, timeoutMs);
 
     // Retry once with refreshed ID token if token just expired.
     if (res.status === 401) {
       const freshToken = await getFreshIdToken(true);
       headers.set('Authorization', `Bearer ${freshToken}`);
-      const retry = await fetch(`${API_BASE}${path}`, { ...options, headers });
+      const retry = await fetchWithTimeout(`${API_BASE}${path}`, { ...options, headers }, timeoutMs);
       if (!retry.ok) {
         const body = await retry.json().catch(() => ({}));
         throw new ApiError(retry.status, body.detail || 'Authentication failed.');
@@ -67,7 +88,7 @@ async function apiRequest<T>(
 export const api = {
   getMe(mode?: 'student' | 'admin', onSlow?: (s: boolean) => void) {
     const q = mode ? `?mode=${mode}` : '';
-    return apiRequest<AuthMeResponse>(`/api/auth/me${q}`, {}, onSlow);
+    return apiRequest<AuthMeResponse>(`/api/auth/me${q}`, {}, onSlow, DEFAULT_TIMEOUT_MS);
   },
 
   saveProfile(
@@ -83,7 +104,8 @@ export const api = {
     return apiRequest<StudentProfile>(
       '/api/student/profile',
       { method: 'PUT', body: JSON.stringify(payload) },
-      onSlow
+      onSlow,
+      DEFAULT_TIMEOUT_MS
     );
   },
 
@@ -91,12 +113,13 @@ export const api = {
     return apiRequest<AskResponse>(
       '/api/student/ask',
       { method: 'POST', body: JSON.stringify({ question }) },
-      onSlow
+      onSlow,
+      DEFAULT_TIMEOUT_MS
     );
   },
 
-  listDocuments(category?: 'timetable' | 'exam_seating') {
-    const q = category ? `?category=${category}` : '';
+  listDocuments(category?: string) {
+    const q = category ? `?category=${encodeURIComponent(category)}` : '';
     return apiRequest<{ documents: DocumentSummary[] }>(`/api/admin/documents${q}`);
   },
 
@@ -104,7 +127,8 @@ export const api = {
     return apiRequest<{ document: DocumentDetail; extraction: Record<string, unknown> }>(
       '/api/admin/documents/upload',
       { method: 'POST', body: form },
-      onSlow
+      onSlow,
+      UPLOAD_TIMEOUT_MS
     );
   },
 
@@ -112,7 +136,8 @@ export const api = {
     return apiRequest<{ document: DocumentDetail; extraction: Record<string, unknown> }>(
       `/api/admin/documents/${docId}/reprocess`,
       { method: 'POST' },
-      onSlow
+      onSlow,
+      UPLOAD_TIMEOUT_MS
     );
   },
 
@@ -123,8 +148,10 @@ export const api = {
   saveReviewDraft(
     docId: string,
     payload: {
+      doc_category?: DocCategory;
       timetable_entries?: TimetableEntry[];
       exam_seating_entries?: ExamSeatingEntry[];
+      universal_records?: UniversalRecordEntry[];
     }
   ) {
     return apiRequest<DocumentDetail>(`/api/admin/documents/${docId}/review`, {
@@ -135,12 +162,15 @@ export const api = {
 
   publishDocument(
     docId: string,
-    options: { replacePreviousExam?: boolean } = {}
+    options: { replacePreviousExam?: boolean; docCategory?: DocCategory } = {}
   ) {
     const q = options.replacePreviousExam === false ? '?replace_previous_exam=false' : '?replace_previous_exam=true';
     return apiRequest<{ published: Record<string, unknown>; document: DocumentDetail }>(
       `/api/admin/documents/${docId}/publish${q}`,
-      { method: 'POST', body: JSON.stringify({}) }
+      {
+        method: 'POST',
+        body: JSON.stringify(options.docCategory ? { doc_category: options.docCategory } : {}),
+      }
     );
   },
 

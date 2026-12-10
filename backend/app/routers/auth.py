@@ -11,6 +11,7 @@ from app.config import (
     SECTION_OPTIONS,
     SECTIONS_BY_BRANCH,
     SEMESTER_OPTIONS,
+    UNIVERSAL_DOC_CATEGORIES,
     Settings,
     get_settings,
 )
@@ -51,6 +52,7 @@ def get_me(
             "semesters": SEMESTER_OPTIONS,
             "sections": SECTION_OPTIONS,
             "sections_by_branch": SECTIONS_BY_BRANCH,
+            "doc_categories": UNIVERSAL_DOC_CATEGORIES,
             "srn_regex": srn_regex,
             "srn_example": "25SUUBECS0210",
         },

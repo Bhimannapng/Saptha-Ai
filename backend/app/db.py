@@ -16,6 +16,7 @@ from app.config import (
     SECTION_OPTIONS,
     SECTIONS_BY_BRANCH,
     SEMESTER_OPTIONS,
+    UNIVERSAL_DOC_CATEGORIES,
     canonicalize_branch,
     canonicalize_section,
 )
@@ -55,18 +56,36 @@ SCHEMA_DDL: list[str] = [
     """
     CREATE TABLE IF NOT EXISTS uploaded_documents (
         id UUID PRIMARY KEY,
-        doc_category TEXT NOT NULL CHECK (doc_category IN ('timetable', 'exam_seating')),
+        doc_category TEXT NOT NULL,
         title TEXT NOT NULL,
         original_filename TEXT NOT NULL,
         mime_type TEXT NOT NULL,
         file_size_bytes INTEGER NOT NULL,
         sha256_hash TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('uploaded', 'processing', 'review_ready', 'published', 'failed', 'archived')),
+        status TEXT NOT NULL,
         error_message TEXT,
         uploaded_by UUID NOT NULL REFERENCES users(id),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    """,
+    """
+    ALTER TABLE uploaded_documents DROP CONSTRAINT IF EXISTS uploaded_documents_doc_category_check;
+    """,
+    """
+    ALTER TABLE uploaded_documents DROP CONSTRAINT IF EXISTS uploaded_documents_status_check;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS file_format TEXT;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS summary_text TEXT;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS classification_confidence TEXT DEFAULT 'high';
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_uploaded_documents_sha256 ON uploaded_documents (sha256_hash);
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_uploaded_documents_cat_created
@@ -131,6 +150,15 @@ SCHEMA_DDL: list[str] = [
     ON timetable_entries (is_active, branch, semester, section, day_of_week, start_time);
     """,
     """
+    ALTER TABLE timetable_entries ADD COLUMN IF NOT EXISTS source_sheet TEXT;
+    """,
+    """
+    ALTER TABLE timetable_entries ADD COLUMN IF NOT EXISTS source_row INTEGER;
+    """,
+    """
+    ALTER TABLE timetable_entries ADD COLUMN IF NOT EXISTS source_cell TEXT;
+    """,
+    """
     CREATE TABLE IF NOT EXISTS exam_seating_entries (
         id UUID PRIMARY KEY,
         version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
@@ -154,6 +182,68 @@ SCHEMA_DDL: list[str] = [
     """
     CREATE INDEX IF NOT EXISTS idx_exam_seating_active_srn
     ON exam_seating_entries (is_active, srn, exam_date);
+    """,
+    """
+    ALTER TABLE exam_seating_entries ADD COLUMN IF NOT EXISTS source_sheet TEXT;
+    """,
+    """
+    ALTER TABLE exam_seating_entries ADD COLUMN IF NOT EXISTS source_row INTEGER;
+    """,
+    """
+    ALTER TABLE exam_seating_entries ADD COLUMN IF NOT EXISTS source_cell TEXT;
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS document_chunks (
+        id UUID PRIMARY KEY,
+        document_id UUID NOT NULL REFERENCES uploaded_documents(id) ON DELETE CASCADE,
+        version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+        chunk_index INTEGER NOT NULL,
+        heading TEXT,
+        source_sheet TEXT,
+        source_page INTEGER,
+        source_slide INTEGER,
+        source_row INTEGER,
+        source_cell TEXT,
+        chunk_text TEXT NOT NULL,
+        search_vector TSVECTOR GENERATED ALWAYS AS (
+            to_tsvector('english', coalesce(heading, '') || ' ' || chunk_text)
+        ) STORED,
+        is_active BOOLEAN NOT NULL DEFAULT FALSE
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_document_chunks_fts ON document_chunks USING GIN (search_vector);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_document_chunks_version ON document_chunks (version_id, chunk_index);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS university_records (
+        id UUID PRIMARY KEY,
+        version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+        doc_category TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        branch TEXT,
+        semester INTEGER,
+        section TEXT,
+        event_date TEXT,
+        details JSONB NOT NULL DEFAULT '{}'::jsonb,
+        summary_text TEXT NOT NULL,
+        source_sheet TEXT,
+        source_page INTEGER,
+        source_slide INTEGER,
+        source_row INTEGER,
+        source_cell TEXT,
+        confidence TEXT NOT NULL DEFAULT 'high',
+        needs_review BOOLEAN NOT NULL DEFAULT FALSE,
+        review_note TEXT,
+        is_active BOOLEAN NOT NULL DEFAULT FALSE
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_university_records_active_cat
+    ON university_records (is_active, doc_category, branch, semester);
     """,
     """
     CREATE TABLE IF NOT EXISTS ai_usage_logs (
@@ -295,6 +385,7 @@ class DatabaseManager:
                     "semesters": SEMESTER_OPTIONS,
                     "sections": SECTION_OPTIONS,
                     "sections_by_branch": SECTIONS_BY_BRANCH,
+                    "doc_categories": UNIVERSAL_DOC_CATEGORIES,
                 },
             }
             for key, val in defaults.items():
@@ -417,6 +508,23 @@ class PostgresRepository:
             conn.commit()
             return _serialize_row(row)  # type: ignore[return-value]
 
+    def find_duplicate_document_by_hash(self, sha256_hash: str) -> dict[str, Any] | None:
+        """Find an existing non-failed document with matching SHA-256 hash to prevent duplicate AI processing."""
+        with self._db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT d.id, d.doc_category, d.title, d.original_filename, d.status, d.created_at,
+                       v.id AS version_id, v.version_number, v.is_active AS is_published
+                FROM uploaded_documents d
+                LEFT JOIN document_versions v ON v.document_id = d.id
+                WHERE d.sha256_hash = %s AND d.status IN ('review_ready', 'published')
+                ORDER BY d.created_at DESC
+                LIMIT 1
+                """,
+                (sha256_hash,),
+            ).fetchone()
+            return _serialize_row(row)
+
     def create_document_record(
         self,
         doc_category: str,
@@ -427,6 +535,7 @@ class PostgresRepository:
         sha256_hash: str,
         uploaded_by: str,
         file_bytes: bytes,
+        file_format: str | None = None,
     ) -> dict[str, Any]:
         """Create document metadata, initial version row, and store binary file safely."""
         doc_id = str(uuid.uuid4())
@@ -435,14 +544,24 @@ class PostgresRepository:
             doc_row = conn.execute(
                 """
                 INSERT INTO uploaded_documents (
-                    id, doc_category, title, original_filename, mime_type,
+                    id, doc_category, title, original_filename, mime_type, file_format,
                     file_size_bytes, sha256_hash, status, uploaded_by
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'uploaded', %s)
-                RETURNING id, doc_category, title, original_filename, mime_type,
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'uploaded', %s)
+                RETURNING id, doc_category, title, original_filename, mime_type, file_format,
                           file_size_bytes, sha256_hash, status, error_message, created_at, updated_at
                 """,
-                (doc_id, doc_category, title, original_filename, mime_type, file_size_bytes, sha256_hash, uploaded_by),
+                (
+                    doc_id,
+                    doc_category,
+                    title,
+                    original_filename,
+                    mime_type,
+                    file_format,
+                    file_size_bytes,
+                    sha256_hash,
+                    uploaded_by,
+                ),
             ).fetchone()
             conn.execute(
                 "INSERT INTO document_files (document_id, content) VALUES (%s, %s)",
@@ -470,6 +589,73 @@ class PostgresRepository:
             )
             conn.commit()
 
+    def update_document_classification(
+        self,
+        doc_id: str,
+        doc_category: str,
+        confidence: str = "high",
+        summary_text: str | None = None,
+    ) -> None:
+        """Persist auto-detected category and purpose summary."""
+        with self._db.connection() as conn:
+            conn.execute(
+                """
+                UPDATE uploaded_documents
+                SET doc_category = %s,
+                    classification_confidence = %s,
+                    summary_text = COALESCE(%s, summary_text),
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (doc_category, confidence, summary_text, doc_id),
+            )
+            conn.commit()
+
+    def _insert_chunks_in_tx(
+        self,
+        conn: Any,
+        doc_id: str,
+        version_id: str,
+        chunks: list[dict[str, Any]],
+        is_active: bool = False,
+    ) -> int:
+        """Batch-insert extracted document chunks into document_chunks inside an open transaction."""
+        conn.execute("DELETE FROM document_chunks WHERE version_id = %s", (version_id,))
+        if not chunks:
+            return 0
+        params = [
+            (
+                str(uuid.uuid4()),
+                doc_id,
+                version_id,
+                int(c.get("chunk_index", idx)),
+                c.get("heading"),
+                c.get("source_sheet"),
+                c.get("source_page"),
+                c.get("source_slide"),
+                c.get("source_row"),
+                c.get("source_cell"),
+                c["chunk_text"],
+                is_active,
+            )
+            for idx, c in enumerate(chunks)
+            if (c.get("chunk_text") or "").strip()
+        ]
+        if params:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO document_chunks (
+                        id, document_id, version_id, chunk_index, heading,
+                        source_sheet, source_page, source_slide, source_row, source_cell,
+                        chunk_text, is_active
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    params,
+                )
+        return len(params)
+
     def save_timetable_extraction(
         self,
         doc_id: str,
@@ -481,8 +667,10 @@ class PostgresRepository:
         warnings: list[str],
         entries: list[dict[str, Any]],
         fallback_semester: int = 1,
+        chunks: list[dict[str, Any]] | None = None,
+        summary_text: str | None = None,
     ) -> dict[str, Any]:
-        """Store deduplicated draft timetable rows and processing job telemetry."""
+        """Batch-store deduplicated draft timetable rows, optional chunks, and processing telemetry."""
         seen: set[tuple[Any, ...]] = set()
         deduped: list[dict[str, Any]] = []
         flagged = 0
@@ -504,16 +692,8 @@ class PostgresRepository:
 
         with self._db.connection() as conn:
             conn.execute("DELETE FROM timetable_entries WHERE version_id = %s", (version_id,))
-            for e in deduped:
-                conn.execute(
-                    """
-                    INSERT INTO timetable_entries (
-                        id, version_id, academic_term, branch, semester, section, day_of_week,
-                        subject_name, subject_code, start_time, end_time, classroom, faculty,
-                        confidence, needs_review, review_note, is_active
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::time, %s::time, %s, %s, %s, %s, %s, FALSE)
-                    """,
+            if deduped:
+                rows_params = [
                     (
                         str(uuid.uuid4()),
                         version_id,
@@ -528,11 +708,29 @@ class PostgresRepository:
                         e["end_time"],
                         e.get("classroom"),
                         e.get("faculty"),
+                        e.get("source_sheet"),
+                        e.get("source_row"),
+                        e.get("source_cell"),
                         e.get("confidence", "high"),
                         bool(e.get("needs_review", False)),
                         e.get("review_note"),
-                    ),
-                )
+                    )
+                    for e in deduped
+                ]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO timetable_entries (
+                            id, version_id, academic_term, branch, semester, section, day_of_week,
+                            subject_name, subject_code, start_time, end_time, classroom, faculty,
+                            source_sheet, source_row, source_cell,
+                            confidence, needs_review, review_note, is_active
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
+                        """,
+                        rows_params,
+                    )
+            chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks or [], is_active=False)
             conn.execute(
                 """
                 INSERT INTO document_processing_jobs (
@@ -553,11 +751,18 @@ class PostgresRepository:
                 ),
             )
             conn.execute(
-                "UPDATE uploaded_documents SET status = 'review_ready', error_message = NULL, updated_at = NOW() WHERE id = %s",
-                (doc_id,),
+                """
+                UPDATE uploaded_documents
+                SET status = 'review_ready',
+                    summary_text = COALESCE(%s, summary_text),
+                    error_message = NULL,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (summary_text, doc_id),
             )
             conn.commit()
-        return {"entry_count": len(deduped), "flagged_count": flagged}
+        return {"entry_count": len(deduped), "flagged_count": flagged, "chunk_count": chunk_count}
 
     def save_exam_seating_extraction(
         self,
@@ -569,8 +774,10 @@ class PostgresRepository:
         estimated_cost_usd: float,
         warnings: list[str],
         entries: list[dict[str, Any]],
+        chunks: list[dict[str, Any]] | None = None,
+        summary_text: str | None = None,
     ) -> dict[str, Any]:
-        """Store deduplicated draft exam seating rows and processing telemetry."""
+        """Batch-store deduplicated draft exam seating rows and processing telemetry."""
         seen: set[tuple[Any, ...]] = set()
         deduped: list[dict[str, Any]] = []
         flagged = 0
@@ -589,16 +796,8 @@ class PostgresRepository:
 
         with self._db.connection() as conn:
             conn.execute("DELETE FROM exam_seating_entries WHERE version_id = %s", (version_id,))
-            for e in deduped:
-                conn.execute(
-                    """
-                    INSERT INTO exam_seating_entries (
-                        id, version_id, exam_name, exam_date, start_time, end_time,
-                        srn, student_name, subject_name, subject_code, room_number,
-                        seat_number, block_or_floor, confidence, needs_review, review_note, is_active
-                    )
-                    VALUES (%s, %s, %s, %s::date, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                    """,
+            if deduped:
+                rows_params = [
                     (
                         str(uuid.uuid4()),
                         version_id,
@@ -613,11 +812,29 @@ class PostgresRepository:
                         e.get("room_number"),
                         e.get("seat_number"),
                         e.get("block_or_floor"),
+                        e.get("source_sheet"),
+                        e.get("source_row"),
+                        e.get("source_cell"),
                         e.get("confidence", "high"),
                         bool(e.get("needs_review", False)),
                         e.get("review_note"),
-                    ),
-                )
+                    )
+                    for e in deduped
+                ]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO exam_seating_entries (
+                            id, version_id, exam_name, exam_date, start_time, end_time,
+                            srn, student_name, subject_name, subject_code, room_number,
+                            seat_number, block_or_floor, source_sheet, source_row, source_cell,
+                            confidence, needs_review, review_note, is_active
+                        )
+                        VALUES (%s, %s, %s, %s::date, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
+                        """,
+                        rows_params,
+                    )
+            chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks or [], is_active=False)
             conn.execute(
                 """
                 INSERT INTO document_processing_jobs (
@@ -638,27 +855,133 @@ class PostgresRepository:
                 ),
             )
             conn.execute(
-                "UPDATE uploaded_documents SET status = 'review_ready', error_message = NULL, updated_at = NOW() WHERE id = %s",
-                (doc_id,),
+                """
+                UPDATE uploaded_documents
+                SET status = 'review_ready',
+                    summary_text = COALESCE(%s, summary_text),
+                    error_message = NULL,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (summary_text, doc_id),
             )
             conn.commit()
-        return {"entry_count": len(deduped), "flagged_count": flagged}
+        return {"entry_count": len(deduped), "flagged_count": flagged, "chunk_count": chunk_count}
+
+    def save_universal_extraction(
+        self,
+        doc_id: str,
+        version_id: str,
+        doc_category: str,
+        classification_confidence: str,
+        summary_text: str,
+        model_used: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_cost_usd: float,
+        warnings: list[str],
+        records: list[dict[str, Any]],
+        chunks: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Store universal JSONB structured records and searchable document chunks for admin review."""
+        flagged = sum(1 for r in records if r.get("needs_review"))
+        with self._db.connection() as conn:
+            conn.execute("DELETE FROM university_records WHERE version_id = %s", (version_id,))
+            if records:
+                rec_params = [
+                    (
+                        str(uuid.uuid4()),
+                        version_id,
+                        doc_category,
+                        r.get("record_type") or "general",
+                        (r.get("title") or "Untitled Record")[:240],
+                        canonicalize_branch(r.get("branch")) if r.get("branch") else None,
+                        int(r["semester"]) if r.get("semester") else None,
+                        canonicalize_section(r.get("section"), branch=r.get("branch")) if r.get("section") else None,
+                        r.get("event_date"),
+                        json.dumps(r.get("details") or {}),
+                        (r.get("summary_text") or r.get("title") or "")[:2000],
+                        r.get("source_sheet"),
+                        r.get("source_page"),
+                        r.get("source_slide"),
+                        r.get("source_row"),
+                        r.get("source_cell"),
+                        r.get("confidence", "high"),
+                        bool(r.get("needs_review", False)),
+                        r.get("review_note"),
+                    )
+                    for r in records
+                ]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO university_records (
+                            id, version_id, doc_category, record_type, title, branch, semester, section,
+                            event_date, details, summary_text, source_sheet, source_page, source_slide,
+                            source_row, source_cell, confidence, needs_review, review_note, is_active
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
+                        """,
+                        rec_params,
+                    )
+            chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks, is_active=False)
+            conn.execute(
+                """
+                INSERT INTO document_processing_jobs (
+                    id, document_id, model_used, status, input_tokens, output_tokens,
+                    estimated_cost_usd, flagged_count, warnings, completed_at
+                )
+                VALUES (%s, %s, %s, 'completed', %s, %s, %s, %s, %s::jsonb, NOW())
+                """,
+                (
+                    str(uuid.uuid4()),
+                    doc_id,
+                    model_used,
+                    input_tokens,
+                    output_tokens,
+                    estimated_cost_usd,
+                    flagged,
+                    json.dumps(warnings),
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE uploaded_documents
+                SET doc_category = %s,
+                    classification_confidence = %s,
+                    summary_text = %s,
+                    status = 'review_ready',
+                    error_message = NULL,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (doc_category, classification_confidence, summary_text, doc_id),
+            )
+            conn.commit()
+        return {"entry_count": len(records), "chunk_count": chunk_count, "flagged_count": flagged}
 
     def list_documents(self, doc_category: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
-        """List uploaded documents with latest version & job summary (no binary bytes fetched)."""
+        """List uploaded documents with latest version, chunk count, and extraction summary."""
         with self._db.connection() as conn:
             where = "WHERE d.doc_category = %s" if doc_category else ""
             params: list[Any] = [doc_category] if doc_category else []
             params.extend([limit, offset])
             rows = conn.execute(
                 f"""
-                SELECT d.id, d.doc_category, d.title, d.original_filename, d.mime_type,
+                SELECT d.id, d.doc_category, d.title, d.original_filename, d.mime_type, d.file_format,
+                       d.summary_text, d.classification_confidence,
                        d.file_size_bytes, d.status, d.error_message, d.created_at, d.updated_at,
                        v.id AS version_id, v.version_number, v.is_active AS is_published, v.published_at,
                        (SELECT flagged_count FROM document_processing_jobs j
                         WHERE j.document_id = d.id ORDER BY j.started_at DESC LIMIT 1) AS flagged_count,
                        (SELECT model_used FROM document_processing_jobs j
-                        WHERE j.document_id = d.id ORDER BY j.started_at DESC LIMIT 1) AS model_used
+                        WHERE j.document_id = d.id ORDER BY j.started_at DESC LIMIT 1) AS model_used,
+                       (SELECT COUNT(*) FROM document_chunks c WHERE c.version_id = v.id) AS chunk_count,
+                       CASE
+                           WHEN d.doc_category = 'timetable' THEN (SELECT COUNT(*) FROM timetable_entries t WHERE t.version_id = v.id)
+                           WHEN d.doc_category = 'exam_seating' THEN (SELECT COUNT(*) FROM exam_seating_entries e WHERE e.version_id = v.id)
+                           ELSE (SELECT COUNT(*) FROM university_records r WHERE r.version_id = v.id)
+                       END AS entry_count
                 FROM uploaded_documents d
                 LEFT JOIN document_versions v ON v.document_id = d.id
                 {where}
@@ -670,11 +993,12 @@ class PostgresRepository:
             return [_serialize_row(r) for r in rows]  # type: ignore[misc]
 
     def get_document_detail(self, doc_id: str) -> dict[str, Any] | None:
-        """Fetch document metadata, latest job warnings, and draft/published rows."""
+        """Fetch document metadata, latest job warnings, extracted records, and preview chunks."""
         with self._db.connection() as conn:
             doc = conn.execute(
                 """
-                SELECT d.id, d.doc_category, d.title, d.original_filename, d.mime_type,
+                SELECT d.id, d.doc_category, d.title, d.original_filename, d.mime_type, d.file_format,
+                       d.summary_text, d.classification_confidence,
                        d.file_size_bytes, d.status, d.error_message, d.created_at, d.updated_at,
                        v.id AS version_id, v.version_number, v.is_active AS is_published, v.published_at
                 FROM uploaded_documents d
@@ -696,6 +1020,7 @@ class PostgresRepository:
             ).fetchone()
             ver_id = doc["version_id"]
             entries: list[dict[str, Any]] = []
+            universal_records: list[dict[str, Any]] = []
             if doc["doc_category"] == "timetable":
                 rows = conn.execute(
                     """
@@ -705,7 +1030,7 @@ class PostgresRepository:
                     (ver_id,),
                 ).fetchall()
                 entries = [_serialize_row(r) for r in rows]  # type: ignore[misc]
-            else:
+            elif doc["doc_category"] == "exam_seating":
                 rows = conn.execute(
                     """
                     SELECT * FROM exam_seating_entries WHERE version_id = %s
@@ -714,9 +1039,31 @@ class PostgresRepository:
                     (ver_id,),
                 ).fetchall()
                 entries = [_serialize_row(r) for r in rows]  # type: ignore[misc]
+            else:
+                u_rows = conn.execute(
+                    """
+                    SELECT * FROM university_records WHERE version_id = %s
+                    ORDER BY event_date NULLS LAST, title
+                    """,
+                    (ver_id,),
+                ).fetchall()
+                universal_records = [_serialize_row(r) for r in u_rows]  # type: ignore[misc]
+
+            c_rows = conn.execute(
+                """
+                SELECT id, chunk_index, heading, source_sheet, source_page, source_slide, source_row, source_cell, chunk_text
+                FROM document_chunks
+                WHERE version_id = %s
+                ORDER BY chunk_index ASC
+                LIMIT 50
+                """,
+                (ver_id,),
+            ).fetchall()
             result = _serialize_row(doc) or {}
             result["job"] = _serialize_row(job)
             result["entries"] = entries
+            result["universal_records"] = universal_records
+            result["chunks"] = [_serialize_row(c) for c in c_rows]
             return result
 
     def replace_draft_entries(
@@ -726,29 +1073,28 @@ class PostgresRepository:
         version_id: str,
         timetable_entries: list[dict[str, Any]] | None,
         exam_seating_entries: list[dict[str, Any]] | None,
+        universal_records: list[dict[str, Any]] | None = None,
+        new_doc_category: str | None = None,
     ) -> None:
-        """Save admin edits on extracted rows before publishing."""
+        """Save admin edits on extracted rows or document category before publishing."""
+        effective_category = new_doc_category or doc_category
         with self._db.connection() as conn:
-            if doc_category == "timetable" and timetable_entries is not None:
+            if new_doc_category and new_doc_category != doc_category:
+                conn.execute(
+                    "UPDATE uploaded_documents SET doc_category = %s, updated_at = NOW() WHERE id = %s",
+                    (new_doc_category, doc_id),
+                )
+            if effective_category == "timetable" and timetable_entries is not None:
                 conn.execute("DELETE FROM timetable_entries WHERE version_id = %s", (version_id,))
-                for e in timetable_entries:
-                    canon_branch = canonicalize_branch(e["branch"])
-                    conn.execute(
-                        """
-                        INSERT INTO timetable_entries (
-                            id, version_id, academic_term, branch, semester, section, day_of_week,
-                            subject_name, subject_code, start_time, end_time, classroom, faculty,
-                            confidence, needs_review, review_note, is_active
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::time, %s::time, %s, %s, 'high', %s, %s, FALSE)
-                        """,
+                if timetable_entries:
+                    params = [
                         (
                             e.get("id") or str(uuid.uuid4()),
                             version_id,
                             e.get("academic_term"),
-                            canon_branch,
+                            canonicalize_branch(e["branch"]),
                             int(e.get("semester") or 1),
-                            canonicalize_section(e["section"], branch=canon_branch),
+                            canonicalize_section(e["section"], branch=canonicalize_branch(e["branch"])),
                             int(e["day_of_week"]),
                             e["subject_name"].strip(),
                             e.get("subject_code"),
@@ -756,22 +1102,31 @@ class PostgresRepository:
                             normalize_hhmm(e["end_time"]) or e["end_time"],
                             e.get("classroom"),
                             e.get("faculty"),
+                            e.get("source_sheet"),
+                            e.get("source_row"),
+                            e.get("source_cell"),
                             bool(e.get("needs_review", False)),
                             e.get("review_note"),
-                        ),
-                    )
-            elif doc_category == "exam_seating" and exam_seating_entries is not None:
-                conn.execute("DELETE FROM exam_seating_entries WHERE version_id = %s", (version_id,))
-                for e in exam_seating_entries:
-                    conn.execute(
-                        """
-                        INSERT INTO exam_seating_entries (
-                            id, version_id, exam_name, exam_date, start_time, end_time,
-                            srn, student_name, subject_name, subject_code, room_number,
-                            seat_number, block_or_floor, confidence, needs_review, review_note, is_active
                         )
-                        VALUES (%s, %s, %s, %s::date, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
-                        """,
+                        for e in timetable_entries
+                    ]
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            """
+                            INSERT INTO timetable_entries (
+                                id, version_id, academic_term, branch, semester, section, day_of_week,
+                                subject_name, subject_code, start_time, end_time, classroom, faculty,
+                                source_sheet, source_row, source_cell,
+                                confidence, needs_review, review_note, is_active
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::time, %s::time, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
+                            """,
+                            params,
+                        )
+            elif effective_category == "exam_seating" and exam_seating_entries is not None:
+                conn.execute("DELETE FROM exam_seating_entries WHERE version_id = %s", (version_id,))
+                if exam_seating_entries:
+                    params = [
                         (
                             e.get("id") or str(uuid.uuid4()),
                             version_id,
@@ -786,10 +1141,65 @@ class PostgresRepository:
                             e.get("room_number"),
                             e.get("seat_number"),
                             e.get("block_or_floor"),
+                            e.get("source_sheet"),
+                            e.get("source_row"),
+                            e.get("source_cell"),
                             bool(e.get("needs_review", False)),
                             e.get("review_note"),
-                        ),
-                    )
+                        )
+                        for e in exam_seating_entries
+                    ]
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            """
+                            INSERT INTO exam_seating_entries (
+                                id, version_id, exam_name, exam_date, start_time, end_time,
+                                srn, student_name, subject_name, subject_code, room_number,
+                                seat_number, block_or_floor, source_sheet, source_row, source_cell,
+                                confidence, needs_review, review_note, is_active
+                            )
+                            VALUES (%s, %s, %s, %s::date, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
+                            """,
+                            params,
+                        )
+            elif universal_records is not None:
+                conn.execute("DELETE FROM university_records WHERE version_id = %s", (version_id,))
+                if universal_records:
+                    params = [
+                        (
+                            e.get("id") or str(uuid.uuid4()),
+                            version_id,
+                            effective_category,
+                            e.get("record_type") or "general",
+                            e["title"].strip(),
+                            canonicalize_branch(e.get("branch")) if e.get("branch") else None,
+                            int(e["semester"]) if e.get("semester") else None,
+                            canonicalize_section(e.get("section"), branch=e.get("branch")) if e.get("section") else None,
+                            e.get("event_date"),
+                            json.dumps(e.get("details") or {}),
+                            e["summary_text"].strip(),
+                            e.get("source_sheet"),
+                            e.get("source_page"),
+                            e.get("source_slide"),
+                            e.get("source_row"),
+                            e.get("source_cell"),
+                            bool(e.get("needs_review", False)),
+                            e.get("review_note"),
+                        )
+                        for e in universal_records
+                    ]
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            """
+                            INSERT INTO university_records (
+                                id, version_id, doc_category, record_type, title, branch, semester, section,
+                                event_date, details, summary_text, source_sheet, source_page, source_slide,
+                                source_row, source_cell, confidence, needs_review, review_note, is_active
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
+                            """,
+                            params,
+                        )
             conn.execute(
                 "UPDATE uploaded_documents SET status = 'review_ready', updated_at = NOW() WHERE id = %s",
                 (doc_id,),
@@ -805,8 +1215,9 @@ class PostgresRepository:
         override_section: str | None = None,
         override_exam_name: str | None = None,
         replace_previous_exam: bool = True,
+        override_category: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically publish extracted rows and archive superseded active rows."""
+        """Atomically publish extracted records & searchable chunks, archiving superseded versions."""
         with self._db.connection() as conn:
             doc = conn.execute(
                 """
@@ -820,8 +1231,14 @@ class PostgresRepository:
             if not doc:
                 raise ValueError("Document not found.")
             ver_id = doc["version_id"]
+            doc_category = override_category or doc["doc_category"]
+            if override_category and override_category != doc["doc_category"]:
+                conn.execute(
+                    "UPDATE uploaded_documents SET doc_category = %s WHERE id = %s",
+                    (override_category, doc_id),
+                )
 
-            if doc["doc_category"] == "timetable":
+            if doc_category == "timetable":
                 if override_branch or override_semester or override_section:
                     conn.execute(
                         """
@@ -857,7 +1274,7 @@ class PostgresRepository:
                     "UPDATE timetable_entries SET is_active = TRUE, needs_review = FALSE WHERE version_id = %s",
                     (ver_id,),
                 )
-            else:
+            elif doc_category == "exam_seating":
                 if override_exam_name:
                     conn.execute(
                         "UPDATE exam_seating_entries SET exam_name = %s WHERE version_id = %s",
@@ -872,6 +1289,16 @@ class PostgresRepository:
                 if replace_previous_exam:
                     conn.execute(
                         "UPDATE exam_seating_entries SET is_active = FALSE WHERE is_active = TRUE AND version_id <> %s",
+                        (ver_id,),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE document_chunks c
+                        SET is_active = FALSE
+                        FROM document_versions v
+                        JOIN uploaded_documents d ON d.id = v.document_id
+                        WHERE c.version_id = v.id AND d.doc_category = 'exam_seating' AND v.id <> %s
+                        """,
                         (ver_id,),
                     )
                     conn.execute(
@@ -895,7 +1322,25 @@ class PostgresRepository:
                     "UPDATE exam_seating_entries SET is_active = TRUE, needs_review = FALSE WHERE version_id = %s",
                     (ver_id,),
                 )
+            else:
+                cnt_row = conn.execute(
+                    """
+                    SELECT (SELECT COUNT(*) FROM university_records WHERE version_id = %s) +
+                           (SELECT COUNT(*) FROM document_chunks WHERE version_id = %s) AS total_items
+                    """,
+                    (ver_id, ver_id),
+                ).fetchone()
+                if not cnt_row or cnt_row["total_items"] == 0:
+                    raise ValueError("Cannot publish a document with no extracted records or text chunks.")
+                conn.execute(
+                    "UPDATE university_records SET is_active = TRUE, needs_review = FALSE, doc_category = %s WHERE version_id = %s",
+                    (doc_category, ver_id),
+                )
 
+            conn.execute(
+                "UPDATE document_chunks SET is_active = TRUE WHERE version_id = %s",
+                (ver_id,),
+            )
             conn.execute(
                 """
                 UPDATE document_versions
@@ -909,7 +1354,7 @@ class PostgresRepository:
                 (doc_id,),
             )
             conn.commit()
-            return {"document_id": doc_id, "version_id": str(ver_id), "status": "published"}
+            return {"document_id": doc_id, "version_id": str(ver_id), "status": "published", "doc_category": doc_category}
 
     def delete_document(self, doc_id: str) -> bool:
         """Delete document, stored file bytes, versions, and extracted rows cleanly."""
@@ -952,6 +1397,145 @@ class PostgresRepository:
                 (srn.replace(" ", "").upper(),),
             ).fetchall()
             return [_serialize_row(r) for r in rows]  # type: ignore[misc]
+
+    def search_universal_context(
+        self,
+        query: str,
+        branch: str,
+        semester: int,
+        section: str,
+        limit_records: int = 8,
+        limit_chunks: int = 6,
+    ) -> dict[str, Any]:
+        """Search active university_records (JSONB) and document_chunks (FTS) with conflict detection."""
+        canon_branch = canonicalize_branch(branch)
+        canon_section = canonicalize_section(section, branch=canon_branch)
+        with self._db.connection() as conn:
+            rec_rows = conn.execute(
+                """
+                SELECT r.record_type, r.title, r.branch, r.semester, r.section, r.event_date,
+                       r.details, r.summary_text, r.source_sheet, r.source_page, r.source_slide,
+                       r.source_row, r.source_cell, r.doc_category,
+                       d.id AS document_id, d.title AS document_title, v.version_number, v.published_at
+                FROM university_records r
+                JOIN document_versions v ON v.id = r.version_id
+                JOIN uploaded_documents d ON d.id = v.document_id
+                WHERE r.is_active = TRUE
+                  AND (r.branch IS NULL OR r.branch = %s)
+                  AND (r.semester IS NULL OR r.semester = %s)
+                  AND (r.section IS NULL OR r.section = %s)
+                ORDER BY
+                    (CASE WHEN r.title ILIKE %s OR r.summary_text ILIKE %s THEN 0 ELSE 1 END),
+                    v.published_at DESC NULLS LAST
+                LIMIT %s
+                """,
+                (canon_branch, semester, canon_section, f"%{query[:60]}%", f"%{query[:60]}%", limit_records),
+            ).fetchall()
+
+            chunk_rows = conn.execute(
+                """
+                SELECT c.heading, c.source_sheet, c.source_page, c.source_slide, c.source_row, c.source_cell,
+                       c.chunk_text, d.id AS document_id, d.title AS document_title, d.doc_category,
+                       v.version_number, v.published_at,
+                       ts_rank(c.search_vector, plainto_tsquery('english', %s)) AS rank_score
+                FROM document_chunks c
+                JOIN document_versions v ON v.id = c.version_id
+                JOIN uploaded_documents d ON d.id = v.document_id
+                WHERE c.is_active = TRUE
+                  AND c.search_vector @@ plainto_tsquery('english', %s)
+                ORDER BY rank_score DESC, v.published_at DESC NULLS LAST
+                LIMIT %s
+                """,
+                (query, query, limit_chunks),
+            ).fetchall()
+
+            if not chunk_rows:
+                # Fallback for short codes/acronyms like 'CIE' or '25BECSE301'
+                tokens = [t for t in query.split() if len(t) >= 3][:4]
+                if tokens:
+                    like_clauses = " OR ".join(["c.chunk_text ILIKE %s" for _ in tokens])
+                    like_params: list[Any] = [f"%{t}%" for t in tokens] + [limit_chunks]
+                    chunk_rows = conn.execute(
+                        f"""
+                        SELECT c.heading, c.source_sheet, c.source_page, c.source_slide, c.source_row, c.source_cell,
+                               c.chunk_text, d.id AS document_id, d.title AS document_title, d.doc_category,
+                               v.version_number, v.published_at
+                        FROM document_chunks c
+                        JOIN document_versions v ON v.id = c.version_id
+                        JOIN uploaded_documents d ON d.id = v.document_id
+                        WHERE c.is_active = TRUE AND ({like_clauses})
+                        ORDER BY v.published_at DESC NULLS LAST
+                        LIMIT %s
+                        """,
+                        like_params,
+                    ).fetchall()
+
+            conflict_rows = conn.execute(
+                """
+                SELECT d.doc_category, COUNT(DISTINCT d.id) AS doc_count,
+                       ARRAY_AGG(d.title || ' (v' || v.version_number || ')' ORDER BY v.published_at DESC NULLS LAST) AS titles
+                FROM uploaded_documents d
+                JOIN document_versions v ON v.document_id = d.id
+                WHERE v.is_active = TRUE
+                  AND d.doc_category IN ('academic_calendar', 'exam_timetable', 'rules')
+                GROUP BY d.doc_category
+                HAVING COUNT(DISTINCT d.id) > 1
+                """
+            ).fetchall()
+
+        sources_map: dict[str, dict[str, Any]] = {}
+        formatted_chunks: list[dict[str, Any]] = []
+        for row in chunk_rows:
+            loc_parts = []
+            if row.get("source_sheet"):
+                loc_parts.append(f"Sheet {row['source_sheet']}")
+            if row.get("source_page"):
+                loc_parts.append(f"Page {row['source_page']}")
+            if row.get("source_slide"):
+                loc_parts.append(f"Slide {row['source_slide']}")
+            if row.get("source_row"):
+                loc_parts.append(f"Row {row['source_row']}")
+            loc = ", ".join(loc_parts) or None
+            doc_id = str(row["document_id"])
+            sources_map[f"{doc_id}:{loc or ''}"] = {
+                "document_id": doc_id,
+                "title": row["document_title"],
+                "doc_category": row["doc_category"],
+                "version_number": int(row["version_number"] or 1),
+                "source_location": loc,
+            }
+            formatted_chunks.append(
+                {
+                    "document_title": row["document_title"],
+                    "doc_category": row["doc_category"],
+                    "source_location": loc,
+                    "heading": row.get("heading"),
+                    "text": row["chunk_text"][:1400],
+                }
+            )
+
+        formatted_records: list[dict[str, Any]] = []
+        for row in rec_rows:
+            doc_id = str(row["document_id"])
+            if not any(s["document_id"] == doc_id for s in sources_map.values()):
+                sources_map[doc_id] = {
+                    "document_id": doc_id,
+                    "title": row["document_title"],
+                    "doc_category": row["doc_category"],
+                    "version_number": int(row["version_number"] or 1),
+                }
+            formatted_records.append(_serialize_row(row) or {})
+
+        conflicts = [
+            f"Multiple active '{c['doc_category']}' documents exist: {', '.join(c['titles'])}"
+            for c in conflict_rows
+        ]
+        return {
+            "records": formatted_records,
+            "chunks": formatted_chunks,
+            "sources": list(sources_map.values()),
+            "conflicts": conflicts,
+        }
 
     def log_ai_usage(
         self,

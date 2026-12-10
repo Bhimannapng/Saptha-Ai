@@ -1,12 +1,14 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
   CheckCircle2,
   ClipboardList,
   FileSpreadsheet,
+  FileText,
   FileUp,
   FolderOpen,
+  Layers,
   Loader2,
   LogOut,
   RefreshCw,
@@ -18,14 +20,18 @@ import {
 import { api } from '../lib/api';
 import type {
   CatalogData,
+  DocCategory,
   DocumentDetail,
+  DocumentStatus,
   DocumentSummary,
   ExamSeatingEntry,
   TimetableEntry,
+  UniversalRecordEntry,
   UsageSummary,
 } from '../types';
 
 type AdminTab = 'add' | 'documents' | 'timetable' | 'exam_seating';
+type UploadCategoryChoice = 'timetable' | 'exam_seating' | 'universal';
 
 interface AdminDashboardProps {
   adminEmail: string;
@@ -34,19 +40,44 @@ interface AdminDashboardProps {
 }
 
 const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const REVIEW_PAGE_SIZE = 40;
 
-function StatusBadge({ status }: { status: DocumentSummary['status'] }) {
-  const styles: Record<DocumentSummary['status'], string> = {
+const DEFAULT_CATEGORIES: Array<{ code: DocCategory; label: string }> = [
+  { code: 'timetable', label: 'Class Timetable' },
+  { code: 'exam_seating', label: 'Exam Seating' },
+  { code: 'exam_timetable', label: 'Exam Timetable' },
+  { code: 'academic_calendar', label: 'Academic Calendar' },
+  { code: 'university_notice', label: 'University Notice' },
+  { code: 'circular', label: 'Student Circular' },
+  { code: 'subject_notes', label: 'Subject Notes' },
+  { code: 'question_bank', label: 'Question Bank' },
+  { code: 'assignment', label: 'Assignment' },
+  { code: 'syllabus', label: 'Syllabus' },
+  { code: 'attendance', label: 'Attendance Document' },
+  { code: 'faculty_info', label: 'Faculty Information' },
+  { code: 'rules', label: 'University Rules & Regulations' },
+  { code: 'unclassified', label: 'Unclassified Document' },
+];
+
+function StatusBadge({ status }: { status: DocumentStatus }) {
+  const styles: Record<DocumentStatus, string> = {
     published: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     review_ready: 'bg-amber-50 text-amber-800 border-amber-200',
+    validating: 'bg-blue-50 text-blue-700 border-blue-200',
+    extracting: 'bg-blue-50 text-blue-700 border-blue-200',
+    analysing: 'bg-blue-50 text-blue-700 border-blue-200',
+    classifying: 'bg-blue-50 text-blue-700 border-blue-200',
+    structuring: 'bg-blue-50 text-blue-700 border-blue-200',
+    validating_records: 'bg-blue-50 text-blue-700 border-blue-200',
     processing: 'bg-blue-50 text-blue-700 border-blue-200',
     uploaded: 'bg-slate-100 text-slate-700 border-slate-200',
     failed: 'bg-red-50 text-red-700 border-red-200',
     archived: 'bg-slate-100 text-slate-500 border-slate-200',
   };
+  const label = status === 'review_ready' ? 'awaiting review' : status.replace(/_/g, ' ');
   return (
-    <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${styles[status]}`}>
-      {status.replace('_', ' ')}
+    <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${styles[status] || styles.uploaded}`}>
+      {label}
     </span>
   );
 }
@@ -56,6 +87,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   catalog,
   onSignOut,
 }) => {
+  const categoryOptions = catalog.doc_categories?.length ? catalog.doc_categories : DEFAULT_CATEGORIES;
+
   const [tab, setTab] = useState<AdminTab>('add');
   const [docs, setDocs] = useState<DocumentSummary[]>([]);
   const [loadingDocs, setLoadingDocs] = useState(false);
@@ -65,7 +98,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [srnRegex, setSrnRegex] = useState(catalog.srn_regex);
 
   // Upload state
-  const [uploadCategory, setUploadCategory] = useState<'timetable' | 'exam_seating'>('timetable');
+  const [uploadMode, setUploadMode] = useState<UploadCategoryChoice>('timetable');
+  const [universalCategory, setUniversalCategory] = useState<string>('auto');
   const [title, setTitle] = useState('');
   const [branchHint, setBranchHint] = useState('');
   const [semesterHint, setSemesterHint] = useState('');
@@ -78,10 +112,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Review & Publish drawer state
   const [reviewDoc, setReviewDoc] = useState<DocumentDetail | null>(null);
+  const [reviewCategory, setReviewCategory] = useState<DocCategory>('timetable');
   const [ttDrafts, setTtDrafts] = useState<TimetableEntry[]>([]);
   const [examDrafts, setExamDrafts] = useState<ExamSeatingEntry[]>([]);
+  const [universalDrafts, setUniversalDrafts] = useState<UniversalRecordEntry[]>([]);
   const [replacePrevExam, setReplacePrevExam] = useState(true);
   const [savingReview, setSavingReview] = useState(false);
+  const [ttFilterSection, setTtFilterSection] = useState('');
+  const [flaggedOnly, setFlaggedOnly] = useState(false);
+  const [reviewPage, setReviewPage] = useState(0);
+  const [showChunks, setShowChunks] = useState(false);
+
+  const loadIntoReview = (detail: DocumentDetail) => {
+    setReviewDoc(detail);
+    setReviewCategory(detail.doc_category);
+    setTtFilterSection('');
+    setFlaggedOnly(false);
+    setReviewPage(0);
+    setShowChunks(false);
+    if (detail.doc_category === 'timetable') {
+      setTtDrafts((detail.entries || []) as TimetableEntry[]);
+      setExamDrafts([]);
+      setUniversalDrafts([]);
+    } else if (detail.doc_category === 'exam_seating') {
+      setExamDrafts((detail.entries || []) as ExamSeatingEntry[]);
+      setTtDrafts([]);
+      setUniversalDrafts([]);
+    } else {
+      setUniversalDrafts(detail.universal_records || []);
+      setTtDrafts([]);
+      setExamDrafts([]);
+    }
+  };
 
   const fetchDocs = useCallback(async () => {
     setLoadingDocs(true);
@@ -115,12 +177,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setBanner(null);
     try {
       const detail = await api.getDocumentDetail(docId);
-      setReviewDoc(detail);
-      if (detail.doc_category === 'timetable') {
-        setTtDrafts(detail.entries as TimetableEntry[]);
-      } else {
-        setExamDrafts(detail.entries as ExamSeatingEntry[]);
-      }
+      loadIntoReview(detail);
     } catch (err: unknown) {
       setBanner({ type: 'err', text: (err as Error)?.message || 'Could not load document entries.' });
     }
@@ -129,22 +186,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFile) {
-      setBanner({ type: 'err', text: 'Please select a PDF, Excel (.xlsx), or CSV file.' });
+      setBanner({ type: 'err', text: 'Please select a supported university document first.' });
       return;
     }
     setBanner(null);
     setUploading(true);
 
+    const effectiveCategory =
+      uploadMode === 'timetable'
+        ? 'timetable'
+        : uploadMode === 'exam_seating'
+          ? 'exam_seating'
+          : universalCategory;
+
     try {
       const form = new FormData();
       form.append('file', selectedFile);
-      form.append('doc_category', uploadCategory);
+      form.append('doc_category', effectiveCategory);
       form.append('title', title.trim());
-      if (uploadCategory === 'timetable') {
+      if (effectiveCategory === 'timetable') {
         if (branchHint) form.append('branch_hint', branchHint);
         if (semesterHint) form.append('semester_hint', semesterHint);
         if (sectionHint) form.append('section_hint', sectionHint);
-      } else if (examNameHint.trim()) {
+      } else if (effectiveCategory === 'exam_seating' && examNameHint.trim()) {
         form.append('exam_name_hint', examNameHint.trim());
       }
 
@@ -154,16 +218,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await fetchDocs();
       await fetchUsageAndConfig();
 
-      setReviewDoc(res.document);
-      if (res.document.doc_category === 'timetable') {
-        setTtDrafts(res.document.entries as TimetableEntry[]);
+      loadIntoReview(res.document);
+      if (res.extraction?.duplicate_reused) {
+        setBanner({ type: 'ok', text: String(res.extraction.message || 'Duplicate file reused safely.') });
       } else {
-        setExamDrafts(res.document.entries as ExamSeatingEntry[]);
+        const modeNote = res.extraction?.extraction_mode === 'deterministic' ? ' (deterministic Excel engine · 0 AI tokens)' : '';
+        setBanner({
+          type: 'ok',
+          text: `Document processed cleanly${modeNote}! Review extracted data below and click Confirm & Publish Live.`,
+        });
       }
-      setBanner({
-        type: 'ok',
-        text: 'Document uploaded and extracted! Review the extracted rows below and click Publish when ready.',
-      });
     } catch (err: unknown) {
       setBanner({ type: 'err', text: (err as Error)?.message || 'Upload or extraction failed.' });
       await fetchDocs();
@@ -180,17 +244,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       await api.saveReviewDraft(
         reviewDoc.id,
-        reviewDoc.doc_category === 'timetable'
-          ? { timetable_entries: ttDrafts }
-          : { exam_seating_entries: examDrafts }
+        reviewCategory === 'timetable'
+          ? { doc_category: reviewCategory, timetable_entries: ttDrafts }
+          : reviewCategory === 'exam_seating'
+            ? { doc_category: reviewCategory, exam_seating_entries: examDrafts }
+            : { doc_category: reviewCategory, universal_records: universalDrafts }
       );
       if (publishNow) {
-        const pub = await api.publishDocument(reviewDoc.id, { replacePreviousExam: replacePrevExam });
-        setReviewDoc(pub.document);
+        const pub = await api.publishDocument(reviewDoc.id, {
+          replacePreviousExam: replacePrevExam,
+          docCategory: reviewCategory,
+        });
+        loadIntoReview(pub.document);
         setBanner({ type: 'ok', text: `"${reviewDoc.title}" is now published live to students!` });
       } else {
         const refreshed = await api.getDocumentDetail(reviewDoc.id);
-        setReviewDoc(refreshed);
+        loadIntoReview(refreshed);
         setBanner({ type: 'ok', text: 'Draft edits saved.' });
       }
       await fetchDocs();
@@ -216,19 +285,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleReprocess = async (docId: string) => {
     setBanner(null);
     try {
-      const res = await api.reprocessDocument(docId);
+      const res = await api.reprocessDocument(docId, setSlowUpload);
       await fetchDocs();
       await fetchUsageAndConfig();
-      setReviewDoc(res.document);
-      if (res.document.doc_category === 'timetable') {
-        setTtDrafts(res.document.entries as TimetableEntry[]);
-      } else {
-        setExamDrafts(res.document.entries as ExamSeatingEntry[]);
-      }
+      loadIntoReview(res.document);
       setBanner({ type: 'ok', text: 'Re-extraction complete. Ready for review.' });
     } catch (err: unknown) {
       setBanner({ type: 'err', text: (err as Error)?.message || 'Reprocess failed.' });
       await fetchDocs();
+    } finally {
+      setSlowUpload(false);
     }
   };
 
@@ -248,6 +314,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       : tab === 'exam_seating'
         ? docs.filter((d) => d.doc_category === 'exam_seating')
         : docs;
+
+  const ttSections = useMemo(
+    () => Array.from(new Set(ttDrafts.map((r) => r.section))).sort(),
+    [ttDrafts]
+  );
+
+  const filteredTtIndices = useMemo(() => {
+    const out: number[] = [];
+    ttDrafts.forEach((row, idx) => {
+      if (ttFilterSection && row.section !== ttFilterSection) return;
+      if (flaggedOnly && !row.needs_review) return;
+      out.push(idx);
+    });
+    return out;
+  }, [ttDrafts, ttFilterSection, flaggedOnly]);
+
+  const pagedTtIndices = filteredTtIndices.slice(
+    reviewPage * REVIEW_PAGE_SIZE,
+    (reviewPage + 1) * REVIEW_PAGE_SIZE
+  );
 
   return (
     <div className="min-h-screen bg-[#F8F9FC]">
@@ -393,16 +479,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 max-w-2xl">
             <h2 className="font-display text-xl font-bold text-[#0B2252]">Upload University Document</h2>
             <p className="mt-1 text-sm text-slate-500">
-              Upload a Timetable or Exam Seating sheet (PDF, Excel `.xlsx`, or CSV). Gemini extracts structured records into a draft for your review before students see it.
+              Supports timetables, exam seating, notices, circulars, syllabi, calendars, slides, and scanned images. Clean Excel timetables parse deterministically with zero AI calls; you always review before publishing.
             </p>
 
             <form onSubmit={handleUpload} className="mt-6 space-y-4">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <button
                   type="button"
-                  onClick={() => setUploadCategory('timetable')}
+                  onClick={() => setUploadMode('timetable')}
                   className={`rounded-2xl border p-3.5 text-left transition cursor-pointer ${
-                    uploadCategory === 'timetable'
+                    uploadMode === 'timetable'
                       ? 'border-[#0B2252] bg-[#0B2252]/[0.04]'
                       : 'border-slate-200 hover:border-slate-300'
                   }`}
@@ -413,18 +499,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setUploadCategory('exam_seating')}
+                  onClick={() => setUploadMode('exam_seating')}
                   className={`rounded-2xl border p-3.5 text-left transition cursor-pointer ${
-                    uploadCategory === 'exam_seating'
+                    uploadMode === 'exam_seating'
                       ? 'border-[#0B2252] bg-[#0B2252]/[0.04]'
                       : 'border-slate-200 hover:border-slate-300'
                   }`}
                 >
                   <ClipboardList className="h-5 w-5 text-[#B6915B] mb-1.5" />
                   <p className="text-sm font-semibold text-slate-900">Exam Seating</p>
-                  <p className="text-xs text-slate-500">SRN room & seat mapping</p>
+                  <p className="text-xs text-slate-500">SRN room & seat map</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUploadMode('universal')}
+                  className={`rounded-2xl border p-3.5 text-left transition cursor-pointer ${
+                    uploadMode === 'universal'
+                      ? 'border-[#0B2252] bg-[#0B2252]/[0.04]'
+                      : 'border-slate-200 hover:border-slate-300'
+                  }`}
+                >
+                  <Layers className="h-5 w-5 text-emerald-700 mb-1.5" />
+                  <p className="text-sm font-semibold text-slate-900">Universal Doc</p>
+                  <p className="text-xs text-slate-500">Notices, syllabus, PDF, PPTX</p>
                 </button>
               </div>
+
+              {uploadMode === 'universal' && (
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Document Category</label>
+                  <select
+                    value={universalCategory}
+                    onChange={(e) => setUniversalCategory(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-[#0B2252]"
+                  >
+                    <option value="auto">Auto-detect Document Category (Recommended)</option>
+                    {categoryOptions.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Document Title</label>
@@ -434,15 +551,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder={
-                    uploadCategory === 'timetable'
-                      ? 'e.g. CSE Sem 3 CSE01 Timetable - Odd 2026'
-                      : 'e.g. End Sem Exam Seating Dec 2026'
+                    uploadMode === 'timetable'
+                      ? 'e.g. CSE Sem 3 All Sections Timetable - Odd 2026'
+                      : uploadMode === 'exam_seating'
+                        ? 'e.g. End Sem Exam Seating Dec 2026'
+                        : 'e.g. Academic Calendar / CIE Circular / DS Syllabus'
                   }
                   className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-[#0B2252]"
                 />
               </div>
 
-              {uploadCategory === 'timetable' ? (
+              {uploadMode === 'timetable' ? (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1">Branch Hint (optional)</label>
@@ -500,7 +619,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </select>
                   </div>
                 </div>
-              ) : (
+              ) : uploadMode === 'exam_seating' ? (
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Exam Name Hint (optional)</label>
                   <input
@@ -511,23 +630,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm outline-none focus:border-[#0B2252]"
                   />
                 </div>
-              )}
+              ) : null}
 
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1.5">
-                  File (.pdf, .xlsx, .csv — max 10 MB)
+                  File (PDF, Word .docx, Excel .xlsx/.xls, CSV, PPTX, TXT, RTF, PNG/JPG/WebP — max 10 MB)
                 </label>
                 <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 px-4 py-7 text-center transition hover:border-[#0B2252]">
                   <FileSpreadsheet className="h-7 w-7 text-[#0B2252] mb-2" />
                   <span className="text-sm font-medium text-slate-700">
-                    {selectedFile ? selectedFile.name : 'Click to choose PDF, Excel (.xlsx), or CSV file'}
+                    {selectedFile ? selectedFile.name : 'Click to choose university document'}
                   </span>
                   <span className="mt-1 text-xs text-slate-400">
-                    Stored privately — never exposed publicly to students
+                    Stored privately — SHA-256 duplicate protection enabled
                   </span>
                   <input
                     type="file"
-                    accept=".pdf,.xlsx,.csv"
+                    accept=".pdf,.docx,.txt,.rtf,.xlsx,.xls,.csv,.pptx,.png,.jpg,.jpeg,.webp"
                     className="hidden"
                     onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
                   />
@@ -536,7 +655,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {slowUpload && (
                 <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
-                  Processing document with Gemini AI (may take 10–60s on free-tier cold start)...
+                  Processing document (may take 10–60s on free-tier server wake-up or large files)...
                 </div>
               )}
 
@@ -546,7 +665,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#0B2252] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#13316E] disabled:opacity-60 cursor-pointer"
               >
                 {uploading && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>{uploading ? 'Uploading & Extracting...' : 'Upload & Extract Structured Data'}</span>
+                <span>{uploading ? 'Extracting & Structuring...' : 'Upload & Extract Structured Data'}</span>
               </button>
             </form>
           </div>
@@ -565,7 +684,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : 'Exam Seating Documents'}
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Click Review & Publish to inspect extracted records or replace old versions safely.
+                  Click Review & Publish to inspect extracted records, chunks, or replace old versions safely.
                 </p>
               </div>
               <button
@@ -601,9 +720,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                       <p className="text-xs text-slate-500">
                         {doc.original_filename} · {(doc.file_size_bytes / 1024).toFixed(1)} KB ·{' '}
-                        {doc.doc_category.replace('_', ' ')} · Uploaded{' '}
+                        {doc.doc_category.replace(/_/g, ' ')}
+                        {typeof doc.entry_count === 'number' ? ` · ${doc.entry_count} records` : ''}
+                        {typeof doc.chunk_count === 'number' ? ` · ${doc.chunk_count} chunks` : ''}
+                        {' · Uploaded '}
                         {new Date(doc.created_at).toLocaleDateString('en-IN')}
                       </p>
+                      {doc.summary_text && (
+                        <p className="text-xs text-slate-600 line-clamp-1">{doc.summary_text}</p>
+                      )}
                       {doc.error_message && (
                         <p className="text-xs text-red-700 bg-red-50 rounded-lg px-2.5 py-1 inline-block">
                           Error: {doc.error_message}
@@ -622,7 +747,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => handleReprocess(doc.id)}
-                        title="Re-run Gemini extraction"
+                        title="Re-run extraction"
                         className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 cursor-pointer"
                       >
                         <RefreshCw className="h-4 w-4" />
@@ -648,196 +773,276 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="rounded-3xl border border-[#0B2252]/20 bg-white p-6 shadow-md space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h3 className="font-display text-lg font-bold text-[#0B2252]">
                     Review Extracted Data: {reviewDoc.title}
                   </h3>
                   <StatusBadge status={reviewDoc.status} />
                 </div>
+                {reviewDoc.summary_text && (
+                  <p className="text-xs text-slate-600 mt-1">{reviewDoc.summary_text}</p>
+                )}
                 {reviewDoc.job?.warnings?.length ? (
                   <p className="text-xs text-amber-800 mt-1">
-                    AI Warnings: {reviewDoc.job.warnings.join(' | ')}
+                    Warnings: {reviewDoc.job.warnings.join(' | ')}
                   </p>
                 ) : null}
               </div>
-              <button
-                type="button"
-                onClick={() => setReviewDoc(null)}
-                className="rounded-xl border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {reviewDoc.doc_category === 'timetable' ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 text-slate-600">
-                    <tr>
-                      <th className="p-2">Branch</th>
-                      <th className="p-2">Sem</th>
-                      <th className="p-2">Sec</th>
-                      <th className="p-2">Day</th>
-                      <th className="p-2">Start</th>
-                      <th className="p-2">End</th>
-                      <th className="p-2">Subject</th>
-                      <th className="p-2">Room</th>
-                      <th className="p-2">Faculty</th>
-                      <th className="p-2">Note</th>
-                      <th className="p-2"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {ttDrafts.map((row, idx) => (
-                      <tr key={row.id || idx} className={row.needs_review ? 'bg-amber-50/70' : ''}>
-                        <td className="p-1.5">
-                          <input
-                            value={row.branch}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, branch: e.target.value } : r))
-                              )
-                            }
-                            className="w-28 rounded border border-slate-200 px-2 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5">
-                          <input
-                            type="number"
-                            min={1}
-                            max={8}
-                            value={row.semester}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, semester: Number(e.target.value) } : r))
-                              )
-                            }
-                            className="w-14 rounded border border-slate-200 px-2 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5">
-                          <input
-                            value={row.section}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, section: e.target.value } : r))
-                              )
-                            }
-                            className="w-12 rounded border border-slate-200 px-2 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5">
-                          <select
-                            value={row.day_of_week}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, day_of_week: Number(e.target.value) } : r))
-                              )
-                            }
-                            className="rounded border border-slate-200 px-1.5 py-1"
-                          >
-                            {DAY_LABELS.map((d, dIdx) => (
-                              <option key={d} value={dIdx}>
-                                {d}
-                              </option>
-                            ))}
-                          </select>
-                        </td>
-                        <td className="p-1.5">
-                          <input
-                            value={row.start_time}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, start_time: e.target.value } : r))
-                              )
-                            }
-                            className="w-16 rounded border border-slate-200 px-1.5 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5">
-                          <input
-                            value={row.end_time}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, end_time: e.target.value } : r))
-                              )
-                            }
-                            className="w-16 rounded border border-slate-200 px-1.5 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5">
-                          <input
-                            value={row.subject_name}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, subject_name: e.target.value } : r))
-                              )
-                            }
-                            className="w-40 rounded border border-slate-200 px-2 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5">
-                          <input
-                            value={row.classroom || ''}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, classroom: e.target.value } : r))
-                              )
-                            }
-                            className="w-24 rounded border border-slate-200 px-2 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5">
-                          <input
-                            value={row.faculty || ''}
-                            onChange={(e) =>
-                              setTtDrafts((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, faculty: e.target.value } : r))
-                              )
-                            }
-                            className="w-28 rounded border border-slate-200 px-2 py-1"
-                          />
-                        </td>
-                        <td className="p-1.5 text-amber-800">{row.review_note || (row.needs_review ? 'Verify' : 'OK')}</td>
-                        <td className="p-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setTtDrafts((prev) => prev.filter((_, i) => i !== idx))}
-                            className="text-red-500 hover:text-red-700 cursor-pointer"
-                            title="Remove row"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="flex items-center gap-2">
+                <select
+                  value={reviewCategory}
+                  onChange={(e) => setReviewCategory(e.target.value as DocCategory)}
+                  className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                >
+                  {categoryOptions.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
                 <button
                   type="button"
-                  onClick={() =>
-                    setTtDrafts((prev) => [
-                      ...prev,
-                      {
-                        branch: prev[0]?.branch || 'CSE',
-                        semester: prev[0]?.semester || 1,
-                        section: prev[0]?.section || (catalog.sections_by_branch?.[prev[0]?.branch || 'CSE']?.[0]) || 'CSE01',
-                        day_of_week: 0,
-                        subject_name: '',
-                        start_time: '09:00',
-                        end_time: '10:00',
-                        classroom: '',
-                        faculty: '',
-                        needs_review: false,
-                      },
-                    ])
-                  }
-                  className="mt-2 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  onClick={() => setReviewDoc(null)}
+                  className="rounded-xl border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 cursor-pointer"
                 >
-                  + Add Class Row
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-            ) : (
+            </div>
+
+            {reviewCategory === 'timetable' ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-600">
+                      Showing {filteredTtIndices.length} of {ttDrafts.length} rows
+                    </span>
+                    <select
+                      value={ttFilterSection}
+                      onChange={(e) => {
+                        setTtFilterSection(e.target.value);
+                        setReviewPage(0);
+                      }}
+                      className="rounded-lg border border-slate-200 px-2 py-1"
+                    >
+                      <option value="">All sections ({ttSections.length})</option>
+                      {ttSections.map((sec) => (
+                        <option key={sec} value={sec}>
+                          {sec}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="inline-flex items-center gap-1.5 text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={flaggedOnly}
+                        onChange={(e) => {
+                          setFlaggedOnly(e.target.checked);
+                          setReviewPage(0);
+                        }}
+                      />
+                      Flagged only
+                    </label>
+                  </div>
+                  {filteredTtIndices.length > REVIEW_PAGE_SIZE && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={reviewPage === 0}
+                        onClick={() => setReviewPage((p) => Math.max(0, p - 1))}
+                        className="rounded-lg border border-slate-200 px-2.5 py-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        Prev
+                      </button>
+                      <span>
+                        Page {reviewPage + 1} / {Math.ceil(filteredTtIndices.length / REVIEW_PAGE_SIZE)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={(reviewPage + 1) * REVIEW_PAGE_SIZE >= filteredTtIndices.length}
+                        onClick={() => setReviewPage((p) => p + 1)}
+                        className="rounded-lg border border-slate-200 px-2.5 py-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="p-2">Branch</th>
+                        <th className="p-2">Sem</th>
+                        <th className="p-2">Sec</th>
+                        <th className="p-2">Day</th>
+                        <th className="p-2">Start</th>
+                        <th className="p-2">End</th>
+                        <th className="p-2">Subject</th>
+                        <th className="p-2">Room</th>
+                        <th className="p-2">Faculty</th>
+                        <th className="p-2">Note / Source</th>
+                        <th className="p-2"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {pagedTtIndices.map((idx) => {
+                        const row = ttDrafts[idx];
+                        return (
+                          <tr key={row.id || idx} className={row.needs_review ? 'bg-amber-50/70' : ''}>
+                            <td className="p-1.5">
+                              <input
+                                value={row.branch}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, branch: e.target.value } : r))
+                                  )
+                                }
+                                className="w-24 rounded border border-slate-200 px-2 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5">
+                              <input
+                                type="number"
+                                min={1}
+                                max={8}
+                                value={row.semester}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, semester: Number(e.target.value) } : r))
+                                  )
+                                }
+                                className="w-12 rounded border border-slate-200 px-2 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5">
+                              <input
+                                value={row.section}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, section: e.target.value } : r))
+                                  )
+                                }
+                                className="w-16 rounded border border-slate-200 px-2 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5">
+                              <select
+                                value={row.day_of_week}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, day_of_week: Number(e.target.value) } : r))
+                                  )
+                                }
+                                className="rounded border border-slate-200 px-1.5 py-1"
+                              >
+                                {DAY_LABELS.map((d, dIdx) => (
+                                  <option key={d} value={dIdx}>
+                                    {d}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="p-1.5">
+                              <input
+                                value={row.start_time}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, start_time: e.target.value } : r))
+                                  )
+                                }
+                                className="w-16 rounded border border-slate-200 px-1.5 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5">
+                              <input
+                                value={row.end_time}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, end_time: e.target.value } : r))
+                                  )
+                                }
+                                className="w-16 rounded border border-slate-200 px-1.5 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5">
+                              <input
+                                value={row.subject_name}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, subject_name: e.target.value } : r))
+                                  )
+                                }
+                                className="w-40 rounded border border-slate-200 px-2 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5">
+                              <input
+                                value={row.classroom || ''}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, classroom: e.target.value } : r))
+                                  )
+                                }
+                                className="w-24 rounded border border-slate-200 px-2 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5">
+                              <input
+                                value={row.faculty || ''}
+                                onChange={(e) =>
+                                  setTtDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, faculty: e.target.value } : r))
+                                  )
+                                }
+                                className="w-28 rounded border border-slate-200 px-2 py-1"
+                              />
+                            </td>
+                            <td className="p-1.5 text-amber-800">
+                              {row.review_note || (row.needs_review ? 'Verify' : row.source_cell ? `Cell ${row.source_cell}` : 'OK')}
+                            </td>
+                            <td className="p-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setTtDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                                className="text-red-500 hover:text-red-700 cursor-pointer"
+                                title="Remove row"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTtDrafts((prev) => [
+                        ...prev,
+                        {
+                          branch: prev[0]?.branch || 'CSE',
+                          semester: prev[0]?.semester || 1,
+                          section: prev[0]?.section || catalog.sections_by_branch?.[prev[0]?.branch || 'CSE']?.[0] || 'CSE01',
+                          day_of_week: 0,
+                          subject_name: '',
+                          start_time: '09:00',
+                          end_time: '10:00',
+                          classroom: '',
+                          faculty: '',
+                          needs_review: false,
+                        },
+                      ])
+                    }
+                    className="mt-2 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    + Add Class Row
+                  </button>
+                </div>
+              </div>
+            ) : reviewCategory === 'exam_seating' ? (
               <div className="space-y-3">
                 <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
                   <input
@@ -969,6 +1174,141 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     + Add Seat Row
                   </button>
                 </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="p-2">Type</th>
+                        <th className="p-2">Title</th>
+                        <th className="p-2">Date</th>
+                        <th className="p-2">Branch / Sem</th>
+                        <th className="p-2">Summary</th>
+                        <th className="p-2"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {universalDrafts.map((row, idx) => (
+                        <tr key={row.id || idx} className={row.needs_review ? 'bg-amber-50/70' : ''}>
+                          <td className="p-1.5">
+                            <input
+                              value={row.record_type}
+                              onChange={(e) =>
+                                setUniversalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, record_type: e.target.value } : r))
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.title}
+                              onChange={(e) =>
+                                setUniversalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, title: e.target.value } : r))
+                                )
+                              }
+                              className="w-40 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.event_date || ''}
+                              onChange={(e) =>
+                                setUniversalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, event_date: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.branch || 'All'}
+                              onChange={(e) =>
+                                setUniversalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, branch: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-20 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.summary_text}
+                              onChange={(e) =>
+                                setUniversalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, summary_text: e.target.value } : r))
+                                )
+                              }
+                              className="w-64 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setUniversalDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                              className="text-red-500 hover:text-red-700 cursor-pointer"
+                              title="Remove record"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setUniversalDrafts((prev) => [
+                        ...prev,
+                        {
+                          record_type: 'notice',
+                          title: '',
+                          summary_text: '',
+                          needs_review: false,
+                        },
+                      ])
+                    }
+                    className="mt-2 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    + Add Record
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {reviewDoc.chunks && reviewDoc.chunks.length > 0 && (
+              <div className="border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowChunks((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B2252] cursor-pointer"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  {showChunks ? 'Hide' : 'Preview'} Extracted Searchable Chunks ({reviewDoc.chunks.length})
+                </button>
+                {showChunks && (
+                  <div className="mt-2 max-h-56 overflow-y-auto space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-3 text-xs">
+                    {reviewDoc.chunks.map((c) => (
+                      <div key={c.id} className="rounded-xl bg-white p-2.5 border border-slate-200/70">
+                        <p className="font-semibold text-[#0B2252]">
+                          Chunk #{c.chunk_index + 1}
+                          {c.heading ? ` · ${c.heading}` : ''}
+                          {c.source_page ? ` · Page ${c.source_page}` : ''}
+                          {c.source_slide ? ` · Slide ${c.source_slide}` : ''}
+                          {c.source_sheet ? ` · Sheet ${c.source_sheet}` : ''}
+                          {c.source_row ? ` (Row ${c.source_row})` : ''}
+                        </p>
+                        <p className="mt-1 whitespace-pre-wrap text-slate-600 line-clamp-4">{c.chunk_text}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

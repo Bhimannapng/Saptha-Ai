@@ -1,9 +1,44 @@
 export type UserRole = 'student' | 'admin';
 
+export type DocCategory =
+  | 'timetable'
+  | 'exam_seating'
+  | 'exam_timetable'
+  | 'academic_calendar'
+  | 'university_notice'
+  | 'circular'
+  | 'subject_notes'
+  | 'question_bank'
+  | 'assignment'
+  | 'syllabus'
+  | 'attendance'
+  | 'faculty_info'
+  | 'rules'
+  | 'unclassified';
+
+export type DocumentStatus =
+  | 'uploaded'
+  | 'validating'
+  | 'extracting'
+  | 'analysing'
+  | 'classifying'
+  | 'structuring'
+  | 'validating_records'
+  | 'processing'
+  | 'review_ready'
+  | 'published'
+  | 'failed'
+  | 'archived';
+
 export interface BranchOption {
   code: string;
   label: string;
   section_prefix?: string;
+}
+
+export interface DocCategoryOption {
+  code: DocCategory;
+  label: string;
 }
 
 export interface CatalogData {
@@ -11,6 +46,7 @@ export interface CatalogData {
   semesters: number[];
   sections: string[];
   sections_by_branch: Record<string, string[]>;
+  doc_categories?: DocCategoryOption[];
   srn_regex: string;
   srn_example: string;
 }
@@ -42,8 +78,9 @@ export interface AuthMeResponse {
 export interface SourceReference {
   document_id: string;
   title: string;
-  doc_category: 'timetable' | 'exam_seating';
+  doc_category: string;
   version_number: number;
+  source_location?: string | null;
 }
 
 export interface AskResponse {
@@ -57,12 +94,15 @@ export interface AskResponse {
 
 export interface DocumentSummary {
   id: string;
-  doc_category: 'timetable' | 'exam_seating';
+  doc_category: DocCategory;
   title: string;
   original_filename: string;
   mime_type: string;
+  file_format?: string | null;
+  summary_text?: string | null;
+  classification_confidence?: string | null;
   file_size_bytes: number;
-  status: 'uploaded' | 'processing' | 'review_ready' | 'published' | 'failed' | 'archived';
+  status: DocumentStatus;
   error_message?: string | null;
   created_at: string;
   updated_at: string;
@@ -72,6 +112,8 @@ export interface DocumentSummary {
   published_at?: string | null;
   flagged_count?: number | null;
   model_used?: string | null;
+  chunk_count?: number | null;
+  entry_count?: number | null;
 }
 
 export interface TimetableEntry {
@@ -87,6 +129,9 @@ export interface TimetableEntry {
   end_time: string;
   classroom?: string | null;
   faculty?: string | null;
+  source_sheet?: string | null;
+  source_row?: number | null;
+  source_cell?: string | null;
   confidence?: string;
   needs_review: boolean;
   review_note?: string | null;
@@ -105,9 +150,44 @@ export interface ExamSeatingEntry {
   room_number?: string | null;
   seat_number?: string | null;
   block_or_floor?: string | null;
+  source_sheet?: string | null;
+  source_row?: number | null;
+  source_cell?: string | null;
   confidence?: string;
   needs_review: boolean;
   review_note?: string | null;
+}
+
+export interface UniversalRecordEntry {
+  id?: string;
+  record_type: string;
+  title: string;
+  branch?: string | null;
+  semester?: number | null;
+  section?: string | null;
+  event_date?: string | null;
+  details?: Record<string, unknown>;
+  summary_text: string;
+  source_sheet?: string | null;
+  source_page?: number | null;
+  source_slide?: number | null;
+  source_row?: number | null;
+  source_cell?: string | null;
+  confidence?: string;
+  needs_review: boolean;
+  review_note?: string | null;
+}
+
+export interface DocumentChunkPreview {
+  id: string;
+  chunk_index: number;
+  heading?: string | null;
+  source_sheet?: string | null;
+  source_page?: number | null;
+  source_slide?: number | null;
+  source_row?: number | null;
+  source_cell?: string | null;
+  chunk_text: string;
 }
 
 export interface DocumentDetail extends DocumentSummary {
@@ -120,6 +200,8 @@ export interface DocumentDetail extends DocumentSummary {
     warnings: string[];
   } | null;
   entries: (TimetableEntry | ExamSeatingEntry)[];
+  universal_records?: UniversalRecordEntry[];
+  chunks?: DocumentChunkPreview[];
 }
 
 export interface UsageSummary {

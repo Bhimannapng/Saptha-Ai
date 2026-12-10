@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { Loader2 } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
@@ -21,6 +21,7 @@ export function App() {
   const [loadingMode, setLoadingMode] = useState<'student' | 'admin' | null>(null);
   const [slowServer, setSlowServer] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const manualLoginActiveRef = useRef(false);
 
   const syncSessionWithBackend = useCallback(async (mode?: 'student' | 'admin') => {
     const me = await api.getMe(mode, setSlowServer);
@@ -38,6 +39,11 @@ export function App() {
       if (!user) {
         setAuthMe(null);
         setInitializing(false);
+        return;
+      }
+
+      // Avoid duplicate /api/auth/me request while handleLogin is explicitly syncing the same session.
+      if (manualLoginActiveRef.current) {
         return;
       }
 
@@ -67,6 +73,7 @@ export function App() {
   const handleLogin = async (mode: 'student' | 'admin') => {
     setErrorMsg(null);
     setLoadingMode(mode);
+    manualLoginActiveRef.current = true;
     sessionStorage.setItem('saptha_login_mode', mode);
     try {
       await signInWithGoogle();
@@ -84,6 +91,7 @@ export function App() {
       }
       setErrorMsg(msg || 'Google sign-in failed. Please try again.');
     } finally {
+      manualLoginActiveRef.current = false;
       setLoadingMode(null);
       setSlowServer(false);
     }

@@ -2,6 +2,18 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.3.0] - 2026-12-10
+### Added
+- **Universal Document Intelligence Engine (`file_parser.py`, `classifier.py`, `db.py`):** Support for `.pdf`, `.docx`, `.txt`, `.rtf`, `.xlsx`, `.xls`, `.csv`, `.pptx`, `.png`, `.jpg`, `.jpeg`, `.webp` with zip-bomb/macro/PDF-script checks, rule-based auto-classification across 14 academic categories, SHA-256 duplicate upload detection, granular processing statuses, Gemini Vision OCR for scanned PDFs/images, `document_chunks` (`TSVECTOR` + `GIN`), and `university_records` (`JSONB`) with full Page/Slide/Sheet/Row/Cell traceability.
+- **Deterministic SNPSU Excel Timetable Adapter (`xlsx_timetable_adapter.py`):** Parses stacked multi-section workbooks (`3CSE01`–`3CSE30+`), resolves horizontally merged lab blocks, normalizes afternoon PM timings (`12:15 to 1:15`), enriches short codes from section `Course Allocation` tables, flags multi-room ambiguities for review, and uses batch `executemany` inserts with zero Gemini API calls.
+- **University Domain Guard (`domain_guard.py`) & Expanded Zero-Token Fast Path (`schedule_engine.py`, `chat_service.py`):** Polite off-topic rejection + instant greeting responses with 0 AI calls, plus DB fast paths for next/current/first/last class, specific clock-time lookups (e.g. `11 AM`), weekday schedules, TTL response cache, and conflict reporting.
+- Raised `MAX_SECTIONS_PER_BRANCH` from `25` to `35` and added leading-semester-digit normalization (`3CSE04` -> `CSE04`).
+- Updated frontend (`api.ts`, `App.tsx`, `StudentHome.tsx`, `AdminDashboard.tsx`) with strict `AbortController` timeouts (`60s` Q&A / `95s` uploads), login request deduplication, error Retry buttons, universal category review + chunk preview UI, and paginated draft review tables.
+
+### Fixed
+- Eliminated Gemini hang / `503` failures caused by unstable `gemini-3.8-flash` default and missing HTTP timeouts; switched primary model to `gemini-3.5-flash-lite` with `HttpOptions(timeout=20000)`.
+- Removed untyped `dict[str, Any]` from Gemini `response_schema` (`UniversalRecordExtracted`) so Gemini Developer API structured output succeeds cleanly without `additionalProperties` rejection.
+
 ## [0.2.2] - 2026-12-10
 ### Changed
 - Updated section architecture to **Option A (Branch-Linked Section Codes `01`–`25`)**: each branch now maps to 25 numbered sections (e.g., `CSE01`–`CSE25`, `CSEAIML01`–`CSEAIML25`, `CSEAIDS01`–`CSEAIDS25`, `CSEAI01`–`CSEAI25`, `CSEDS01`–`CSEDS25`, `ISE01`–`ISE25`, `ECE01`–`ECE25`, `EEE01`–`EEE25`, `MECH01`–`MECH25`, `CIVIL01`–`CIVIL25`, `BCA01`–`BCA25`, `MCA01`–`MCA25`, `MTECH01`–`MTECH25`).

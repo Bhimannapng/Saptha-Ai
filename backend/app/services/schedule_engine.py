@@ -120,6 +120,7 @@ def compute_timetable_snapshot(
         "has_timetable": True,
         "ist_iso": now.isoformat(),
         "ist_readable": now.strftime("%A, %d %b %Y, %I:%M %p IST"),
+        "today_dow": today_dow,
         "today_day_name": DAY_NAMES[today_dow],
         "is_sunday_or_empty_today": len(today_classes) == 0,
         "current_class": current_class,
@@ -127,10 +128,28 @@ def compute_timetable_snapshot(
         "next_class_when": next_class_when,
         "today_classes": today_classes,
         "tomorrow_classes": tomorrow_classes,
+        "tomorrow_dow": tomorrow_dow,
         "tomorrow_day_name": DAY_NAMES[tomorrow_dow],
         "weekly_by_day": weekly_named,
         "sources": list(sources_map.values()),
     }
+
+
+def find_class_at_time(
+    entries: list[dict[str, Any]],
+    target_dow: int,
+    target_hhmm: str,
+) -> dict[str, Any] | None:
+    """Find a scheduled class containing target_hhmm on target_dow (start <= t < end)."""
+    target_t = _parse_hhmm(target_hhmm)
+    day_rows = [r for r in entries if int(r["day_of_week"]) == target_dow]
+    day_rows.sort(key=lambda r: _parse_hhmm(r["start_time"]))
+    for row in day_rows:
+        st = _parse_hhmm(row["start_time"])
+        et = _parse_hhmm(row["end_time"])
+        if st <= target_t < et:
+            return row
+    return None
 
 
 def compute_exam_seating_snapshot(

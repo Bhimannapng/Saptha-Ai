@@ -17,6 +17,7 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 ## 2. User Rules & Preferences
 - Always read `PROJECT_MEMORY.md` and `README.md` before new development tasks.
 - Follow analyse → recommend → approval → implement → test → document workflow.
+- **Every time the user asks for an update:** inspect the codebase first, analyze the request, compare alternatives and propose better/more optimal/more secure ideas if available, wait for approval on material changes, then implement, test, and explain **Before vs After** changes cleanly.
 - Explain technical decisions in clear, beginner-friendly English.
 - Strict **₹0-first budget**: never activate paid plans/services without explicit approval.
 - Never hardcode or expose API keys, service account keys, or database credentials in frontend code or Git.
@@ -33,9 +34,11 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 - **Backend:** Python **FastAPI** modular monolith (`backend/app`), hosted on **Render Free** (`render.yaml`).
 - **Database:** **Neon PostgreSQL** (Free Tier, ₹0 permanent, no credit card).
 - **File Storage (V1):** Original PDF/Excel/CSV bytes stored privately in PostgreSQL `document_files` (`BYTEA`) behind `StorageService` (`backend/app/services/storage.py`).
-- **AI Engine (Hybrid):** `google-genai` SDK (`vertexai=False`):
-  - Primary extraction model: `gemini-3.8-flash`, automatic retry + fallback to `gemini-3.5-flash-lite` on 429/503 spikes.
-  - Primary student Q&A model: `gemini-3.5-flash-lite` + deterministic `Asia/Kolkata` Python schedule engine + Zero-Token Fast Path.
+- **AI Engine (Hybrid):** `google-genai` SDK (`vertexai=False`) with `HttpOptions(timeout=20000)`:
+  - Primary model: `gemini-3.5-flash-lite` (fastest verified free-tier model; fallback chain: `gemini-3.7-flash` -> `gemini-3.6-flash` -> `gemini-3.1-flash-lite`).
+  - Deterministic SNPSU Excel timetable extraction (`openpyxl`/`xlrd`) runs with **0 Gemini calls**; Gemini handles semantic/OCR/non-standard docs only.
+  - Domain Guard + Zero-Token Fast Path handles greetings, off-topic rejections, next/current/first/last class, specific clock-time lookups (`11 AM`), weekly timetables, and exam seating strictly from PostgreSQL.
+  - Universal Document Intelligence supports `.pdf`, `.docx`, `.txt`, `.rtf`, `.xlsx`, `.xls`, `.csv`, `.pptx`, `.png`, `.jpg`, `.jpeg`, `.webp` using pure-Python adapters + Gemini Vision OCR, storing chunks in `document_chunks` (`TSVECTOR` + `GIN`) and flexible structured rows in `university_records` (`JSONB`).
 
 ---
 
@@ -53,6 +56,7 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 - `POST /api/admin/documents/{doc_id}/publish` — Atomic version publish & archive superseded records (admin-only)
 - `DELETE /api/admin/documents/{doc_id}` — Delete document & records (admin-only)
 - `GET /api/admin/usage`, `GET /api/admin/audit-logs`, `GET /api/admin/config`, `PUT /api/admin/config/srn-regex`
+- `POST /api/admin/documents/upload` supports `doc_category=auto` or any of 14 universal document categories (`timetable`, `exam_seating`, `exam_timetable`, `academic_calendar`, `university_notice`, `circular`, `subject_notes`, `question_bank`, `assignment`, `syllabus`, `attendance`, `faculty_info`, `rules`, `unclassified`) with SHA-256 duplicate protection.
 
 ---
 
@@ -63,11 +67,13 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 4. `document_files` — `BYTEA` original bytes isolated from metadata queries.
 5. `document_versions` — versioned publication pointer (`is_active`).
 6. `document_processing_jobs` — model used, token counts, estimated cost, flagged count, warnings.
-7. `timetable_entries` — `branch`, `semester`, `section`, `day_of_week`, `subject_name`, `subject_code`, `start_time`, `end_time`, `classroom`, `faculty`, review flags, `is_active`.
-8. `exam_seating_entries` — `exam_name`, `exam_date`, `start_time`, `end_time`, `srn`, `student_name`, `subject_name`, `room_number`, `seat_number`, `block_or_floor`, review flags, `is_active`.
-9. `ai_usage_logs` — per-call model, token usage, estimated USD cost, latency.
-10. `admin_audit_logs` — admin action audit trail.
-11. `system_config` — configurable SRN regex, valid branches/semesters/sections.
+7. `timetable_entries` — `branch` (`MAX_SECTIONS_PER_BRANCH=35`), `semester`, `section` (`CSE01`–`CSE35`), `day_of_week`, `subject_name`, `subject_code`, `start_time`, `end_time`, `classroom`, `faculty`, `source_sheet`, `source_row`, `source_cell`, review flags, `is_active`.
+8. `exam_seating_entries` — `exam_name`, `exam_date`, `start_time`, `end_time`, `srn`, `student_name`, `subject_name`, `room_number`, `seat_number`, `block_or_floor`, `source_sheet`, `source_row`, `source_cell`, review flags, `is_active`.
+9. `document_chunks` — extracted page/slide/sheet/row chunks (`heading`, `chunk_text`, `TSVECTOR` + `GIN` index) with full source traceability.
+10. `university_records` — flexible `JSONB` structured records (`record_type`, `title`, `branch`, `semester`, `section`, `event_date`, `details`, `summary_text`, source metadata) for notices, circulars, syllabi, calendars, assignments, rules, and faculty info.
+11. `ai_usage_logs` — per-call model, token usage, estimated USD cost, latency.
+12. `admin_audit_logs` — admin action audit trail.
+13. `system_config` — configurable SRN regex, valid branches/semesters/sections (`01`–`35`), and universal doc categories.
 
 ---
 

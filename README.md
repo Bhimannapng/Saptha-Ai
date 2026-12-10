@@ -11,19 +11,19 @@ An intelligent university-specific AI platform for **Sapthagiri NPS University (
 
 ## Key Features (V1)
 - **Role-Based Google Login (Firebase Authentication):** Separate Student & Admin sign-in flows verified server-side via Firebase ID tokens and an explicit backend admin email allowlist (`ADMIN_EMAIL_ALLOWLIST`).
-- **Mandatory Student Profile Setup:** Collects Full Name, Branch (including CSE, AIML, AIDS, AI, DS, ECE, EEE, ME, CE, BCA, MCA, M.Tech), Semester (1–8), Branch-Linked Section (`01`–`25`, e.g., `CSE01`–`CSE25`, `CSEAI01`–`CSEAI25`, `CIVIL01`–`CIVIL25`), and validated SRN (e.g., `25SUUBECS0210`) before allowing access.
-- **Ask Saptha AI (Student Assistant):** Clean, mobile-first Installable PWA chat grounded in the student's branch, semester, section, and SRN using `Asia/Kolkata` time awareness and zero-token fast paths for common schedule/exam lookups.
-- **Admin Dashboard (4 Tabs):** Add Document, Uploaded Documents, Timetable, and Exam Seating. Supports PDF, Excel (`.xlsx`), and CSV uploads, Gemini structured extraction, inline draft review/editing, and atomic version publishing.
+- **Mandatory Student Profile Setup:** Collects Full Name, Branch (including CSE, AIML, AIDS, AI, DS, ECE, EEE, ME, CE, BCA, MCA, M.Tech), Semester (1–8), Branch-Linked Section (`01`–`35`, e.g., `CSE01`–`CSE35`, `CSEAI01`–`CSEAI35`, `CIVIL01`–`CIVIL35`), and validated SRN (e.g., `25SUUBECS0210`) before allowing access.
+- **Ask Saptha AI (Student Assistant):** Clean, mobile-first Installable PWA grounded in the student's branch, semester, section, and SRN with `Asia/Kolkata` time awareness, zero-token university domain guard, instant deterministic DB queries (next/current/first/last class, clock-time slots like `11 AM`, weekly timetable, exam seat), and universal FTS/JSONB document retrieval.
+- **Universal Document Intelligence & Admin Dashboard:** Accepts PDF, Word (`.docx`), Text (`.txt`), RTF (`.rtf`), Excel (`.xlsx`, `.xls`), CSV (`.csv`), PowerPoint (`.pptx`), and Images (`.png`, `.jpg`, `.jpeg`, `.webp`). Parses SNPSU multi-section Excel timetables deterministically with zero Gemini calls, provides auto-classification across 14 academic categories, SHA-256 duplicate protection, chunk preview with page/slide/sheet/row traceability, paginated draft review, and atomic version publishing.
 - **Exam Seating Intelligence:** SRN-exact seating lookup (`Room`, `Seat`, `Exam Date`, `Time`, `Subject`) with strict anti-hallucination guarantees and old-record archival.
 
 ---
 
 ## Tech Stack (₹0-First Architecture)
 - **Frontend:** React 18 + TypeScript + Vite + Tailwind CSS v4 (Installable PWA) → **Firebase Hosting** (`saptha-ai-snpsu.web.app`)
-- **Backend:** Python 3.13 + FastAPI (`google-genai`, `google-auth`, `psycopg`, `pypdf`, `openpyxl`) → **Render Free** (`render.yaml`)
-- **Database & V1 Private Document Storage:** **Neon PostgreSQL** (Free Tier)
+- **Backend:** Python 3.13 + FastAPI (`google-genai`, `google-auth`, `psycopg`, `pypdf`, `openpyxl`, `xlrd`, `python-docx`, `python-pptx`, `striprtf`) → **Render Free** (`render.yaml`)
+- **Database & V1 Private Document Storage:** **Neon PostgreSQL** (Free Tier with `TSVECTOR` + `GIN` search index & `JSONB` universal records)
 - **Auth:** **Firebase Authentication** (Spark Plan, Google Sign-In)
-- **AI Engine:** **Gemini API** (`gemini-3.8-flash` primary extraction with automatic fallback to `gemini-3.5-flash-lite`; `gemini-3.5-flash-lite` + Zero-Token Fast Path for student Q&A)
+- **AI Engine:** **Gemini API** (`gemini-3.5-flash-lite` primary with strict `HttpOptions` timeout + fallback chain + Zero-Token Deterministic Excel Parser & Fast Paths)
 
 ---
 
@@ -69,8 +69,9 @@ npm run build
 - `DATABASE_URL` — Neon PostgreSQL connection string (`sslmode=require`)
 - `GEMINI_API_KEY` — Google Gemini API key (backend only, never in frontend!)
 - `GEMINI_USE_VERTEXAI` — `false` (default for Google AI Studio keys)
-- `GEMINI_EXTRACTION_MODEL` — Default `gemini-3.8-flash`
+- `GEMINI_EXTRACTION_MODEL` — Default `gemini-3.5-flash-lite`
 - `GEMINI_CHAT_MODEL` — Default `gemini-3.5-flash-lite`
+- `GEMINI_TIMEOUT_MS` — Default `20000` (20s HTTP timeout per Gemini call)
 - `FIREBASE_PROJECT_ID` — `saptha-ai-snpsu`
 - `ADMIN_EMAIL_ALLOWLIST` — Comma-separated authorized admin emails (`bhimanna2006@gmail.com`)
 - `ALLOWED_ORIGINS` — Frontend origin URLs for CORS

@@ -3,13 +3,42 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 
 ConfidenceLevel = Literal["high", "medium", "low"]
-DocCategory = Literal["timetable", "exam_seating"]
+DocCategory = Literal[
+    "timetable",
+    "exam_seating",
+    "exam_timetable",
+    "academic_calendar",
+    "university_notice",
+    "circular",
+    "subject_notes",
+    "question_bank",
+    "assignment",
+    "syllabus",
+    "attendance",
+    "faculty_info",
+    "rules",
+    "unclassified",
+]
+DocumentStatus = Literal[
+    "uploaded",
+    "validating",
+    "extracting",
+    "analysing",
+    "classifying",
+    "structuring",
+    "validating_records",
+    "processing",
+    "review_ready",
+    "published",
+    "failed",
+    "archived",
+]
 
 
 class UserResponse(BaseModel):
@@ -71,8 +100,9 @@ class SourceReference(BaseModel):
 
     document_id: str
     title: str
-    doc_category: DocCategory
+    doc_category: str
     version_number: int
+    source_location: str | None = None
 
 
 class AskResponse(BaseModel):
@@ -100,6 +130,9 @@ class TimetableEntryExtracted(BaseModel):
     end_time: str = Field(description="24-hour HH:MM format e.g. 10:00 or 16:15")
     classroom: str | None = Field(default=None, description="Room or lab identifier; null if unclear")
     faculty: str | None = Field(default=None, description="Faculty name/initials if available")
+    source_sheet: str | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
     confidence: ConfidenceLevel = "high"
     needs_review: bool = False
     review_note: str | None = None
@@ -130,6 +163,9 @@ class ExamSeatingEntryExtracted(BaseModel):
     room_number: str | None = None
     seat_number: str | None = None
     block_or_floor: str | None = None
+    source_sheet: str | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
     confidence: ConfidenceLevel = "high"
     needs_review: bool = False
     review_note: str | None = None
@@ -159,6 +195,9 @@ class TimetableDraftEntryUpdate(BaseModel):
     end_time: str
     classroom: str | None = None
     faculty: str | None = None
+    source_sheet: str | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
     needs_review: bool = False
     review_note: str | None = None
 
@@ -178,6 +217,67 @@ class ExamSeatingDraftEntryUpdate(BaseModel):
     room_number: str | None = None
     seat_number: str | None = None
     block_or_floor: str | None = None
+    source_sheet: str | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
+    needs_review: bool = False
+    review_note: str | None = None
+
+
+class KeyValueDetail(BaseModel):
+    """Typed key-value metadata pair safe for Gemini Developer API response_schema."""
+
+    key: str
+    value: str
+
+
+class UniversalRecordExtracted(BaseModel):
+    """Flexible structured record extracted from general university documents."""
+
+    record_type: str = Field(description="e.g. exam_schedule, holiday, notice, syllabus_unit, assignment, faculty, rule, general")
+    title: str
+    branch: str | None = None
+    semester: int | None = None
+    section: str | None = None
+    event_date: str | None = Field(default=None, description="ISO date YYYY-MM-DD or readable date text")
+    details_kv: list[KeyValueDetail] = Field(default_factory=list, description="Additional structured attributes as key-value pairs")
+    summary_text: str
+    source_sheet: str | None = None
+    source_page: int | None = None
+    source_slide: int | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
+    confidence: ConfidenceLevel = "high"
+    needs_review: bool = False
+    review_note: str | None = None
+
+
+class UniversalDocumentAnalysis(BaseModel):
+    """AI classification and structured records extraction result for any university document."""
+
+    detected_category: DocCategory = "unclassified"
+    subject_and_purpose: str
+    records: list[UniversalRecordExtracted] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class UniversalRecordDraftUpdate(BaseModel):
+    """Admin-editable structured record for universal documents."""
+
+    id: str | None = None
+    record_type: str = "general"
+    title: str
+    branch: str | None = None
+    semester: int | None = None
+    section: str | None = None
+    event_date: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+    summary_text: str
+    source_sheet: str | None = None
+    source_page: int | None = None
+    source_slide: int | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
     needs_review: bool = False
     review_note: str | None = None
 
@@ -185,14 +285,18 @@ class ExamSeatingDraftEntryUpdate(BaseModel):
 class ReviewUpdateRequest(BaseModel):
     """Admin request to save edited draft entries before publishing."""
 
+    doc_category: DocCategory | None = None
     timetable_entries: list[TimetableDraftEntryUpdate] | None = None
     exam_seating_entries: list[ExamSeatingDraftEntryUpdate] | None = None
+    universal_records: list[UniversalRecordDraftUpdate] | None = None
 
 
 class PublishDocumentRequest(BaseModel):
     """Optional override metadata when publishing a document version."""
 
+    doc_category: DocCategory | None = None
     branch: str | None = None
     semester: int | None = Field(default=None, ge=1, le=8)
     section: str | None = None
     exam_name: str | None = None
+    replace_previous_scope: bool = True

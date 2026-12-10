@@ -12,8 +12,11 @@ from google.genai import types
 from google.genai.errors import APIError
 
 from app.config import Settings
-from app.models import ExamSeatingExtractionResult, TimetableExtractionResult
-from app.services.file_parser import ParsedDocumentContent
+from app.models import (
+    ExamSeatingExtractionResult,
+    TimetableExtractionResult,
+    UniversalDocumentAnalysis,
+)
 
 logger = logging.getLogger("saptha.ai")
 
@@ -62,22 +65,40 @@ class GeminiServiceError(RuntimeError):
 
 
 class GeminiAIEngine:
-    """Wrapper over google-genai with automatic fallback and usage accounting."""
+    """Wrapper over google-genai with timeouts, automatic fallback, and usage/failure accounting."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: genai.Client | None = None
+        self.failure_count: int = 0
+        self.last_error_summary: str | None = None
 
     def _get_client(self) -> genai.Client:
-        """Lazily initialize Gemini API client from environment key."""
+        """Lazily initialize Gemini API client from environment key with explicit HTTP timeout."""
         if not self._settings.gemini_api_key.strip():
             raise GeminiServiceError("GEMINI_API_KEY is not configured on the backend.")
         if self._client is None:
             self._client = genai.Client(
                 api_key=self._settings.gemini_api_key.strip(),
                 vertexai=self._settings.gemini_use_vertexai,
+                http_options=types.HttpOptions(timeout=self._settings.gemini_timeout_ms),
             )
         return self._client
+
+    def _build_model_chain(self, primary_model: str, secondary_model: str | None = None) -> list[str]:
+        """Build deduplicated ordered fallback chain capped at 3 models to avoid latency blowups."""
+        candidates: list[str] = [primary_model]
+        if secondary_model:
+            candidates.append(secondary_model)
+        for m in self._settings.gemini_fallback_models.split(","):
+            m_clean = m.strip()
+            if m_clean:
+                candidates.append(m_clean)
+        deduped: list[str] = []
+        for c in candidates:
+            if c and c not in deduped:
+                deduped.append(c)
+        return deduped[:3]
 
     def _call_with_fallback(
         self,
@@ -86,15 +107,14 @@ class GeminiAIEngine:
         contents: Any,
         config: types.GenerateContentConfig,
     ) -> tuple[Any, str, int]:
-        """Call Gemini model with one transient retry and automatic fallback on rate limits."""
+        """Call Gemini model with strict timeout, one transient retry, and safe fallback."""
         client = self._get_client()
-        models_to_try = [primary_model]
-        if fallback_model and fallback_model != primary_model:
-            models_to_try.append(fallback_model)
+        models_to_try = self._build_model_chain(primary_model, fallback_model)
 
-        last_err: Exception | None = None
-        for model_name in models_to_try:
-            for attempt in range(2):
+        last_err_code: str = "unavailable"
+        for idx, model_name in enumerate(models_to_try):
+            max_attempts = 2 if idx == 0 else 1
+            for attempt in range(max_attempts):
                 started = time.perf_counter()
                 try:
                     response = client.models.generate_content(
@@ -105,18 +125,21 @@ class GeminiAIEngine:
                     latency_ms = int((time.perf_counter() - started) * 1000)
                     return response, model_name, latency_ms
                 except APIError as exc:
-                    last_err = exc
-                    logger.warning("Gemini APIError on %s (attempt %d): %s", model_name, attempt + 1, exc)
-                    if getattr(exc, "code", None) in (429, 503) and attempt == 0:
-                        time.sleep(1.2)
+                    code = getattr(exc, "code", None)
+                    last_err_code = f"HTTP {code or 'APIError'}"
+                    logger.warning("Gemini APIError on %s (attempt %d): code=%s", model_name, attempt + 1, code)
+                    if code in (429, 503) and attempt == 0:
+                        time.sleep(0.8)
                         continue
                     break
                 except Exception as exc:
-                    last_err = exc
-                    logger.warning("Unexpected Gemini error on %s: %s", model_name, exc)
+                    last_err_code = type(exc).__name__
+                    logger.warning("Gemini request failed on %s: %s", model_name, type(exc).__name__)
                     break
 
-        raise GeminiServiceError(f"Gemini API request failed: {last_err}")
+        self.failure_count += 1
+        self.last_error_summary = f"Gemini failed across models ({last_err_code})"
+        raise GeminiServiceError(f"Gemini API request failed cleanly ({last_err_code}).")
 
     def _extract_tokens(self, response: Any) -> tuple[int, int]:
         """Read input and output token counts safely from Gemini response metadata."""
@@ -129,7 +152,7 @@ class GeminiAIEngine:
 
     def extract_timetable(
         self,
-        parsed: ParsedDocumentContent,
+        parsed: Any,
         branch_hint: str | None = None,
         semester_hint: int | None = None,
         section_hint: str | None = None,
@@ -147,12 +170,13 @@ class GeminiAIEngine:
         )
 
         contents: list[Any] = [prompt]
-        if parsed.raw_pdf_bytes is not None:
-            contents.append(types.Part.from_bytes(data=parsed.raw_pdf_bytes, mime_type="application/pdf"))
+        raw_bytes = getattr(parsed, "raw_pdf_bytes", None) or getattr(parsed, "raw_media_bytes", None)
+        if raw_bytes is not None:
+            contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=parsed.mime_type))
             if parsed.text_representation:
-                contents.append(f"Supplemental extracted PDF text:\n{parsed.text_representation[:15000]}")
+                contents.append(f"Supplemental extracted text:\n{parsed.text_representation[:15000]}")
         else:
-            contents.append(f"Spreadsheet / CSV Table:\n{parsed.text_representation[:45000]}")
+            contents.append(f"Spreadsheet / Document Table:\n{parsed.text_representation[:45000]}")
 
         config = types.GenerateContentConfig(
             temperature=0.0,
@@ -178,7 +202,7 @@ class GeminiAIEngine:
 
     def extract_exam_seating(
         self,
-        parsed: ParsedDocumentContent,
+        parsed: Any,
         exam_name_hint: str | None = None,
     ) -> AIResult:
         """Extract structured SRN-to-seat records from PDF, Excel, or CSV content."""
@@ -192,12 +216,13 @@ class GeminiAIEngine:
             f"Admin Hint -> Exam Name: {exam_name_hint or 'Detect from doc'}.\n"
         )
         contents: list[Any] = [prompt]
-        if parsed.raw_pdf_bytes is not None:
-            contents.append(types.Part.from_bytes(data=parsed.raw_pdf_bytes, mime_type="application/pdf"))
+        raw_bytes = getattr(parsed, "raw_pdf_bytes", None) or getattr(parsed, "raw_media_bytes", None)
+        if raw_bytes is not None:
+            contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=parsed.mime_type))
             if parsed.text_representation:
-                contents.append(f"Supplemental extracted PDF text:\n{parsed.text_representation[:15000]}")
+                contents.append(f"Supplemental extracted text:\n{parsed.text_representation[:15000]}")
         else:
-            contents.append(f"Spreadsheet / CSV Table:\n{parsed.text_representation[:45000]}")
+            contents.append(f"Spreadsheet / Document Table:\n{parsed.text_representation[:45000]}")
 
         config = types.GenerateContentConfig(
             temperature=0.0,
@@ -221,26 +246,97 @@ class GeminiAIEngine:
             latency_ms=latency_ms,
         )
 
+    def ocr_image_or_pdf(self, data: bytes, mime_type: str, filename: str) -> AIResult:
+        """Perform multimodal OCR via Gemini Vision ONLY on images or scanned PDFs with minimal text."""
+        prompt = (
+            f"Transcribe all readable text and markdown tables accurately from '{filename}' for "
+            "Sapthagiri NPS University. Preserve headings, dates, SRNs, rooms, and table columns. "
+            "Do NOT invent unreadable words; write [UNCLEAR] if blurry."
+        )
+        contents: list[Any] = [
+            prompt,
+            types.Part.from_bytes(data=data, mime_type=mime_type),
+        ]
+        config = types.GenerateContentConfig(temperature=0.0, max_output_tokens=2048)
+        response, model_used, latency_ms = self._call_with_fallback(
+            self._settings.gemini_extraction_model,
+            self._settings.gemini_chat_model,
+            contents,
+            config,
+        )
+        in_tok, out_tok = self._extract_tokens(response)
+        text = (response.text or "").strip()
+        return AIResult(
+            data=text,
+            model_used=model_used,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=estimate_cost_usd(model_used, in_tok, out_tok),
+            latency_ms=latency_ms,
+        )
+
+    def classify_and_structure_document(
+        self,
+        filename: str,
+        title: str,
+        text_preview: str,
+        hint_category: str | None = None,
+    ) -> AIResult:
+        """Classify university document purpose and extract key structured JSON records."""
+        prompt = (
+            "You are analysing a university document for Sapthagiri NPS University.\n"
+            f"Filename: {filename}\nTitle: {title}\n"
+            f"Suggested category: {hint_category or 'auto-detect'}\n\n"
+            "Rules:\n"
+            "1. Pick the closest detected_category from the schema enum, or 'unclassified' if unsure.\n"
+            "2. Write a concise subject_and_purpose summary.\n"
+            "3. Extract key structured items (notices, holidays, exam schedules, syllabus topics, faculty contacts, assignments, rules) into records.\n"
+            "4. Never invent dates, rooms, or SRNs. Set needs_review=true when ambiguous.\n\n"
+            f"DOCUMENT CONTENT EXCERPT:\n{text_preview[:24000]}"
+        )
+        config = types.GenerateContentConfig(
+            temperature=0.0,
+            response_mime_type="application/json",
+            response_schema=UniversalDocumentAnalysis,
+        )
+        response, model_used, latency_ms = self._call_with_fallback(
+            self._settings.gemini_extraction_model,
+            self._settings.gemini_chat_model,
+            prompt,
+            config,
+        )
+        in_tok, out_tok = self._extract_tokens(response)
+        result_obj = response.parsed or UniversalDocumentAnalysis.model_validate_json(response.text)
+        return AIResult(
+            data=result_obj,
+            model_used=model_used,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=estimate_cost_usd(model_used, in_tok, out_tok),
+            latency_ms=latency_ms,
+        )
+
     def answer_student_question(
         self,
         question: str,
         student_profile: dict[str, Any],
         timetable_context: dict[str, Any],
         seating_context: dict[str, Any],
+        universal_context: dict[str, Any] | None = None,
     ) -> AIResult:
-        """Formulate a concise grounded answer using only verified student records + general knowledge label."""
+        """Formulate a concise grounded answer using verified university DB records and relevant chunks."""
         system_instruction = (
             "You are Saptha AI, the official university intelligence assistant for Sapthagiri NPS University, Bengaluru.\n"
             "Strict Response Rules:\n"
-            "1. For timetable, classroom, faculty, and exam seating questions, rely ONLY on the VERIFIED UNIVERSITY DATA provided in context.\n"
-            "2. NEVER invent classroom numbers, exam rooms, seat numbers, timings, or subjects.\n"
-            "3. If university data is missing or empty, clearly state that the timetable or exam seating information is currently unavailable.\n"
-            "4. When answering general study/academic concepts unrelated to personal schedules, label them clearly as General Academic Guidance (not from university records).\n"
-            "5. Use 12-hour readable times (e.g., 10:00 AM - 11:00 AM) and keep answers concise, structured, and helpful.\n"
-            "6. Mention the verified source document title when citing schedule or seating records.\n"
+            "1. For university schedules, classes, exams, notices, syllabi, calendars, or rules, rely ONLY on the VERIFIED UNIVERSITY DATA and RELEVANT DOCUMENT CHUNKS provided.\n"
+            "2. NEVER invent classroom numbers, exam rooms, seat numbers, timings, dates, or faculty names.\n"
+            "3. If university data is missing for what the student asks, clearly say that the requested university record is unavailable.\n"
+            "4. When answering general university-academic concepts not covered by uploaded documents, label them clearly as General Academic Guidance (not from university records).\n"
+            "5. If conflicting active documents are noted, mention the conflict clearly with dates/versions rather than guessing.\n"
+            "6. Use 12-hour readable times (e.g., 10:00 AM - 11:00 AM) and cite document titles/locations when available.\n"
         )
 
-        context_payload = {
+        context_payload: dict[str, Any] = {
             "student_profile": {
                 "full_name": student_profile["full_name"],
                 "branch": student_profile["branch"],
@@ -257,7 +353,6 @@ class GeminiAIEngine:
                 "next_class_when": timetable_context["next_class_when"],
                 "today_classes": timetable_context["today_classes"],
                 "tomorrow_classes": timetable_context["tomorrow_classes"],
-                "weekly_by_day": timetable_context["weekly_by_day"],
             },
             "exam_seating_summary": {
                 "has_seating": seating_context["has_seating"],
@@ -265,6 +360,11 @@ class GeminiAIEngine:
                 "all_seating_for_srn": seating_context["all_entries"],
             },
         }
+        if universal_context:
+            context_payload["relevant_university_records"] = universal_context.get("records", [])[:10]
+            context_payload["relevant_document_chunks"] = universal_context.get("chunks", [])[:8]
+            if universal_context.get("conflicts"):
+                context_payload["detected_conflicts"] = universal_context["conflicts"]
 
         prompt = (
             f"VERIFIED UNIVERSITY DATA (JSON):\n{context_payload}\n\n"
