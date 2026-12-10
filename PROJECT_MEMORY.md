@@ -79,18 +79,19 @@ Status: V1 Code Complete & Locally Verified — Ready for Live Cloud Provisionin
 - [x] Firebase project `saptha-ai-snpsu` + Web App (`1:559614309212:web:8b0d4bf48e355885bb4799`) + Hosting site (`saptha-ai-snpsu.web.app`)
 - [x] Complete FastAPI backend (`config`, `db`, `models`, `security/auth`, `services/storage`, `services/file_parser`, `services/ai_engine`, `services/schedule_engine`, `services/chat_service`, `routers/*`, `main`)
 - [x] Complete React + TypeScript PWA frontend (`LoginScreen`, `ProfileSetupScreen`, `StudentHome`, `AdminDashboard`, `manifest.webmanifest`, `sw.js`, SNPSU crest & PWA icons)
-- [x] Automated backend suite (`10 passed in 0.98s`), live `uvicorn` HTTP check (`/api/health` 200, unauthenticated `/api/auth/me` 401), live Gemini API structured extraction test (`gemini-3.5-flash-lite`), and production Vite build (`npm run build`)
+- [x] Automated backend suite (`10 passed in 0.95s`), live `uvicorn` HTTP check, live Gemini API structured extraction test (`gemini-3.5-flash-lite`), and production Vite build (`npm run build`)
+- [x] Provisioned & linked Neon PostgreSQL project `muddy-smoke-15485439` (`org-calm-pond-62437922`), verified all 11 schema tables & CRUD round-trip
+- [x] Pushed repository to `https://github.com/Bhimannapng/Saptha-Ai.git` (`main`)
 
 ### Pending (Deployment & Live Verification)
 - [ ] Enable Google Sign-In provider in Firebase Console for `saptha-ai-snpsu`
-- [ ] Provision free Neon PostgreSQL database (`DATABASE_URL`)
-- [ ] Push GitHub repository and deploy backend on Render Free (`render.yaml`)
+- [ ] Deploy backend on Render Free (`render.yaml`) with `DATABASE_URL` and `GEMINI_API_KEY`
 - [ ] Set production `VITE_API_BASE_URL` and deploy frontend with `firebase deploy --only hosting`
-- [ ] Test complete end-to-end journeys on live HTTPS URL (and against live Neon DB)
+- [ ] Test complete end-to-end journeys on live HTTPS URL
 
 ---
 
 ## 7. Known Issues & Notes
 - Live Gemini test showed `gemini-3.8-flash` and `gemini-4-hydrogen` returning temporary `503 UNAVAILABLE` high-demand errors; `GeminiAIEngine` automatically retried and fell back cleanly to `gemini-3.5-flash-lite` which succeeded with structured output.
-- macOS Python 3.13 requires `certifi` SSL bundle (`SSL_CERT_FILE` set automatically in `app/config.py`).
-- Backend tests run against `InMemoryRepo` and a mocked Firebase token verifier because Neon PostgreSQL is not yet provisioned; live Neon SQL execution still needs to be tested once `DATABASE_URL` is configured.
+- - macOS Python 3.13 requires `certifi` SSL bundle (`SSL_CERT_FILE` set automatically in `app/config.py`).
+- Live Neon PostgreSQL schema (all 11 tables) and CRUD operations verified against `muddy-smoke-15485439`; fast offline unit/API tests also run via `InMemoryRepo`.

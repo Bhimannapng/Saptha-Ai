@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+.neon
 *.pem
 *.key
 *serviceAccount*.json
@@ -30,3 +31,4 @@ build/
 .DS_Store
 .vscode/
 .idea/
+.neon
