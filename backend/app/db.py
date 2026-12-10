@@ -254,9 +254,12 @@ class DatabaseManager:
             raise RuntimeError("DATABASE_URL is not configured.")
         self._pool = ConnectionPool(
             conninfo=self._database_url,
-            min_size=1,
+            min_size=0,
             max_size=5,
-            kwargs={"row_factory": dict_row, "prepare_threshold": None},
+            max_idle=240.0,
+            max_lifetime=1800.0,
+            check=ConnectionPool.check_connection,
+            kwargs={"row_factory": dict_row, "prepare_threshold": None, "connect_timeout": 15},
         )
         self.init_schema()
 

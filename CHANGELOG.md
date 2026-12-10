@@ -7,6 +7,7 @@ All notable changes to **Saptha AI** are documented in this file.
 - Updated section architecture to **Option A (Branch-Linked Section Codes `01`–`25`)**: each branch now maps to 25 numbered sections (e.g., `CSE01`–`CSE25`, `CSEAIML01`–`CSEAIML25`, `CSEAIDS01`–`CSEAIDS25`, `CSEAI01`–`CSEAI25`, `CSEDS01`–`CSEDS25`, `ISE01`–`ISE25`, `ECE01`–`ECE25`, `EEE01`–`EEE25`, `MECH01`–`MECH25`, `CIVIL01`–`CIVIL25`, `BCA01`–`BCA25`, `MCA01`–`MCA25`, `MTECH01`–`MTECH25`).
 - Enhanced `canonicalize_section` to normalize timetable variations (such as `cse-1`, `civil002` → `CIVIL02`, or numeric `01` paired with branch `CSE` → `CSE01`) and enforce branch-to-section validation in `PUT /api/student/profile`.
 - Updated `ProfileSetupScreen`, `AdminDashboard`, and `StudentHome` UI for dynamic branch-linked section selection.
+- Added `ConnectionPool.check_connection` + `min_size=0` / `max_idle=240s` in `db.py` so stale TCP sockets after Neon scale-to-zero auto-reconnect cleanly on the first request.
 
 ## [0.2.1] - 2026-12-10
 ### Added
