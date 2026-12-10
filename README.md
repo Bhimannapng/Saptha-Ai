@@ -5,6 +5,10 @@ An intelligent university-specific AI platform for **Sapthagiri NPS University (
 
 ---
 
+## Live URLs (V1 Free Tier)
+- **Frontend PWA (Firebase Hosting):** https://saptha-ai-snpsu.web.app
+- **Backend API (Render Free):** https://saptha-ai-backend.onrender.com (`GET /api/health`)
+
 ## Key Features (V1)
 - **Role-Based Google Login (Firebase Authentication):** Separate Student & Admin sign-in flows verified server-side via Firebase ID tokens and an explicit backend admin email allowlist (`ADMIN_EMAIL_ALLOWLIST`).
 - **Mandatory Student Profile Setup:** Collects Full Name, Branch (including CSE, AIML, AIDS, AI, DS, ECE, EEE, BCA, MCA, M.Tech), Semester (1–8), Section (A–F), and validated SRN (e.g., `25SUUBECS0210`) before allowing access.

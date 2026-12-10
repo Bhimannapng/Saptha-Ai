@@ -2,6 +2,13 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.2.1] - 2026-12-10
+### Added
+- Provisioned and linked Neon PostgreSQL (`muddy-smoke-15485439`, `org-calm-pond-62437922`) and initialized all 11 database tables + `system_config`.
+- Deployed FastAPI backend on Render Free (`https://saptha-ai-backend.onrender.com`, service `srv-dcdc9lbncjis73ae68i0`).
+- Deployed React PWA frontend on Firebase Hosting (`https://saptha-ai-snpsu.web.app`) with Google Sign-In enabled.
+- Verified live health (`database: connected`), CORS, 401 auth barriers, zero leaked secrets in JS bundle, and live desktop/mobile Login UI.
+
 ## [0.2.0] - 2026-12-10
 ### Added
 - Built modular Python FastAPI backend (`backend/app/`) with Firebase ID token verification (`google-auth`), server-side admin allowlist RBAC, PostgreSQL schema & ACID version publishing (`db.py`), `StorageService`, magic-byte + merged-cell Excel/CSV/PDF parsers (`file_parser.py`), `Asia/Kolkata` schedule engine (`schedule_engine.py`), Zero-Token Fast Path + grounded Gemini Q&A (`chat_service.py`), and Gemini structured extraction with automatic fallback (`ai_engine.py`).

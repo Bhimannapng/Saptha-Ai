@@ -1,7 +1,7 @@
 # Saptha AI — Project Memory
 
 Last Updated: 2026-12-10
-Status: V1 Code Complete & Locally Verified — Ready for Live Cloud Provisioning & Deployment
+Status: V1 Deployed Live & Verified (₹0 Free Tier)
 
 ---
 
@@ -82,12 +82,13 @@ Status: V1 Code Complete & Locally Verified — Ready for Live Cloud Provisionin
 - [x] Automated backend suite (`10 passed in 0.95s`), live `uvicorn` HTTP check, live Gemini API structured extraction test (`gemini-3.5-flash-lite`), and production Vite build (`npm run build`)
 - [x] Provisioned & linked Neon PostgreSQL project `muddy-smoke-15485439` (`org-calm-pond-62437922`), verified all 11 schema tables & CRUD round-trip
 - [x] Pushed repository to `https://github.com/Bhimannapng/Saptha-Ai.git` (`main`)
+- [x] Enabled Google Sign-In provider in Firebase Console for `saptha-ai-snpsu`
+- [x] Created Free-tier Render Web Service `saptha-ai-backend` (`srv-dcdc9lbncjis73ae68i0` → `https://saptha-ai-backend.onrender.com`) with Neon `DATABASE_URL` and `GEMINI_API_KEY`
+- [x] Deployed production React PWA to Firebase Hosting (`https://saptha-ai-snpsu.web.app`)
+- [x] Verified live backend health (`status: ok`, `database: connected`), auth/CORS protection, PWA manifest/SW assets, and live Login UI rendering in browser
 
-### Pending (Deployment & Live Verification)
-- [ ] Enable Google Sign-In provider in Firebase Console for `saptha-ai-snpsu`
-- [ ] Deploy backend on Render Free (`render.yaml`) with `DATABASE_URL` and `GEMINI_API_KEY`
-- [ ] Set production `VITE_API_BASE_URL` and deploy frontend with `firebase deploy --only hosting`
-- [ ] Test complete end-to-end journeys on live HTTPS URL
+### Next / Recommended User Check
+- [ ] Sign in interactively on `https://saptha-ai-snpsu.web.app` as Admin (`bhimanna2006@gmail.com`) to upload your first real SNPSU Timetable / Exam Seating PDF, and as a Student to test live Google OAuth end-to-end.
 
 ---
 
