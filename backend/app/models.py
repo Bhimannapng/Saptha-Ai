@@ -34,6 +34,7 @@ DocumentStatus = Literal[
     "structuring",
     "validating_records",
     "processing",
+    "awaiting_cloud_ai",
     "review_ready",
     "published",
     "failed",
@@ -282,12 +283,32 @@ class UniversalRecordDraftUpdate(BaseModel):
     review_note: str | None = None
 
 
+class AcademicCalendarDraftEntryUpdate(BaseModel):
+    """Admin-editable relational academic calendar entry."""
+
+    id: str | None = None
+    event_title: str
+    event_type: str = "academic"
+    start_date: date | None = None
+    end_date: date | None = None
+    branch: str | None = None
+    semester: int | None = None
+    details: str | None = None
+    source_sheet: str | None = None
+    source_page: int | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
+    needs_review: bool = False
+    review_note: str | None = None
+
+
 class ReviewUpdateRequest(BaseModel):
     """Admin request to save edited draft entries before publishing."""
 
     doc_category: DocCategory | None = None
     timetable_entries: list[TimetableDraftEntryUpdate] | None = None
     exam_seating_entries: list[ExamSeatingDraftEntryUpdate] | None = None
+    academic_calendar_entries: list[AcademicCalendarDraftEntryUpdate] | None = None
     universal_records: list[UniversalRecordDraftUpdate] | None = None
 
 

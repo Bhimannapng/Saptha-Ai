@@ -4,21 +4,31 @@ import {
   Calendar,
   CheckCircle2,
   ClipboardList,
+  Cpu,
   FileSpreadsheet,
   FileText,
   FileUp,
   FolderOpen,
+  Laptop,
   Layers,
   Loader2,
   LogOut,
   RefreshCw,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import {
+  getSavedPairingToken,
+  localProcessorClient,
+  savePairingToken,
+  type LocalProcessorHealth,
+} from '../lib/localProcessor';
 import type {
+  AcademicCalendarEntry,
   CatalogData,
   DocCategory,
   DocumentDetail,
@@ -70,11 +80,17 @@ function StatusBadge({ status }: { status: DocumentStatus }) {
     structuring: 'bg-blue-50 text-blue-700 border-blue-200',
     validating_records: 'bg-blue-50 text-blue-700 border-blue-200',
     processing: 'bg-blue-50 text-blue-700 border-blue-200',
+    awaiting_cloud_ai: 'bg-purple-50 text-purple-800 border-purple-200',
     uploaded: 'bg-slate-100 text-slate-700 border-slate-200',
     failed: 'bg-red-50 text-red-700 border-red-200',
     archived: 'bg-slate-100 text-slate-500 border-slate-200',
   };
-  const label = status === 'review_ready' ? 'awaiting review' : status.replace(/_/g, ' ');
+  const label =
+    status === 'review_ready'
+      ? 'awaiting review'
+      : status === 'awaiting_cloud_ai'
+        ? 'awaiting AI consent'
+        : status.replace(/_/g, ' ');
   return (
     <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${styles[status] || styles.uploaded}`}>
       {label}
@@ -107,42 +123,107 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [examNameHint, setExamNameHint] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadPhaseText, setUploadPhaseText] = useState('Extracting & Structuring...');
   const [slowUpload, setSlowUpload] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // MacBook M1 Local Processor state
+  const [localHealth, setLocalHealth] = useState<LocalProcessorHealth | null>(null);
+  const [checkingLocal, setCheckingLocal] = useState(false);
+  const [pairingToken, setPairingToken] = useState(() => getSavedPairingToken());
+  const [localPaired, setLocalPaired] = useState(false);
+  const [pairedEmail, setPairedEmail] = useState('');
+  const [localStatusNote, setLocalStatusNote] = useState('');
 
   // Review & Publish drawer state
   const [reviewDoc, setReviewDoc] = useState<DocumentDetail | null>(null);
   const [reviewCategory, setReviewCategory] = useState<DocCategory>('timetable');
   const [ttDrafts, setTtDrafts] = useState<TimetableEntry[]>([]);
   const [examDrafts, setExamDrafts] = useState<ExamSeatingEntry[]>([]);
+  const [calDrafts, setCalDrafts] = useState<AcademicCalendarEntry[]>([]);
   const [universalDrafts, setUniversalDrafts] = useState<UniversalRecordEntry[]>([]);
   const [replacePrevExam, setReplacePrevExam] = useState(true);
   const [savingReview, setSavingReview] = useState(false);
+  const [runningGeminiFallback, setRunningGeminiFallback] = useState(false);
   const [ttFilterSection, setTtFilterSection] = useState('');
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [reviewPage, setReviewPage] = useState(0);
   const [showChunks, setShowChunks] = useState(false);
+  const [showTables, setShowTables] = useState(false);
+  const [showRawText, setShowRawText] = useState(false);
+  const [geminiEstNote, setGeminiEstNote] = useState<string | null>(null);
 
-  const loadIntoReview = (detail: DocumentDetail) => {
+  const loadIntoReview = (detail: DocumentDetail, estNote: string | null = null) => {
     setReviewDoc(detail);
     setReviewCategory(detail.doc_category);
     setTtFilterSection('');
     setFlaggedOnly(false);
     setReviewPage(0);
     setShowChunks(false);
+    setShowTables(false);
+    setShowRawText(false);
+    setGeminiEstNote(estNote);
     if (detail.doc_category === 'timetable') {
       setTtDrafts((detail.entries || []) as TimetableEntry[]);
       setExamDrafts([]);
+      setCalDrafts([]);
       setUniversalDrafts([]);
     } else if (detail.doc_category === 'exam_seating') {
       setExamDrafts((detail.entries || []) as ExamSeatingEntry[]);
       setTtDrafts([]);
+      setCalDrafts([]);
       setUniversalDrafts([]);
-    } else {
+    } else if (detail.doc_category === 'academic_calendar') {
+      setCalDrafts(detail.academic_calendar_entries || []);
       setUniversalDrafts(detail.universal_records || []);
       setTtDrafts([]);
       setExamDrafts([]);
+    } else {
+      setUniversalDrafts(detail.universal_records || []);
+      setCalDrafts(detail.academic_calendar_entries || []);
+      setTtDrafts([]);
+      setExamDrafts([]);
     }
+  };
+
+  const refreshLocalProcessor = useCallback(async (tokenToVerify?: string) => {
+    setCheckingLocal(true);
+    setLocalStatusNote('');
+    try {
+      const h = await localProcessorClient.checkHealth();
+      setLocalHealth(h);
+      if (!h) {
+        setLocalPaired(false);
+        setPairedEmail('');
+        return;
+      }
+      const activeTok = (tokenToVerify ?? pairingToken).trim();
+      if (activeTok) {
+        try {
+          const verified = await localProcessorClient.verifyPairing(activeTok);
+          setLocalPaired(verified.paired);
+          setPairedEmail(verified.admin_email);
+          savePairingToken(activeTok);
+          setLocalStatusNote(`Connected as ${verified.admin_email}`);
+        } catch (err: unknown) {
+          setLocalPaired(false);
+          setPairedEmail('');
+          setLocalStatusNote((err as Error)?.message || 'Pairing token rejected.');
+        }
+      } else {
+        setLocalPaired(false);
+      }
+    } finally {
+      setCheckingLocal(false);
+    }
+  }, [pairingToken]);
+
+  const disconnectLocalProcessor = () => {
+    setPairingToken('');
+    savePairingToken('');
+    setLocalPaired(false);
+    setPairedEmail('');
+    setLocalStatusNote('Disconnected local Mac processor for this browser session.');
   };
 
   const fetchDocs = useCallback(async () => {
@@ -171,7 +252,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     fetchDocs();
     fetchUsageAndConfig();
-  }, [fetchDocs, fetchUsageAndConfig]);
+    refreshLocalProcessor();
+  }, [fetchDocs, fetchUsageAndConfig, refreshLocalProcessor]);
 
   const openReview = async (docId: string) => {
     setBanner(null);
@@ -200,6 +282,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           : universalCategory;
 
     try {
+      if (localPaired && localHealth?.running && pairingToken.trim()) {
+        setUploadPhaseText('Extracting locally on MacBook M1 (Apple Vision + Tesseract · ₹0 AI)...');
+        const localRes = await localProcessorClient.processDocument(selectedFile, {
+          docCategory: effectiveCategory,
+          title: title.trim(),
+          branchHint: effectiveCategory === 'timetable' ? branchHint || undefined : undefined,
+          semesterHint: effectiveCategory === 'timetable' ? semesterHint || undefined : undefined,
+          sectionHint: effectiveCategory === 'timetable' ? sectionHint || undefined : undefined,
+          examNameHint: effectiveCategory === 'exam_seating' ? examNameHint.trim() || undefined : undefined,
+          pairingToken,
+        });
+        setUploadPhaseText('Uploading original file to Neon Object Storage & saving draft...');
+        const ingestRes = await api.ingestLocalDocument(selectedFile, title.trim(), localRes, setSlowUpload);
+        setTitle('');
+        setSelectedFile(null);
+        await fetchDocs();
+        await fetchUsageAndConfig();
+
+        const rec = localRes.gemini_recommendation;
+        const estNote =
+          rec?.recommended
+            ? `${rec.reason} (Est. ~${rec.estimated_input_tokens ?? '?'} input tokens, $${rec.estimated_cost_usd ?? 0})`
+            : null;
+        loadIntoReview(ingestRes.document, estNote);
+        if (ingestRes.extraction?.duplicate_reused) {
+          setBanner({ type: 'ok', text: String(ingestRes.extraction.message || 'Duplicate file reused safely.') });
+        } else {
+          setBanner({
+            type: 'ok',
+            text: `Processed locally on MacBook in ${localRes.processing_duration_ms} ms (${localRes.extracted_chars} digital + ${localRes.ocr_chars} OCR chars, ₹0 AI)! Stored in Neon Object Storage — review below before publishing.`,
+          });
+        }
+        return;
+      }
+
+      setUploadPhaseText('Uploading & running deterministic cloud extraction (0 auto-Gemini)...');
       const form = new FormData();
       form.append('file', selectedFile);
       form.append('doc_category', effectiveCategory);
@@ -218,11 +336,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await fetchDocs();
       await fetchUsageAndConfig();
 
-      loadIntoReview(res.document);
+      const gemRec = res.extraction?.gemini_recommendation as
+        | { recommended?: boolean; reason?: string; estimated_input_tokens?: number; estimated_cost_usd?: number }
+        | undefined;
+      const estNote =
+        gemRec?.reason
+          ? `${gemRec.reason} (Est. ~${gemRec.estimated_input_tokens ?? '?'} tokens, ~$${gemRec.estimated_cost_usd ?? 0})`
+          : null;
+      loadIntoReview(res.document, estNote);
       if (res.extraction?.duplicate_reused) {
         setBanner({ type: 'ok', text: String(res.extraction.message || 'Duplicate file reused safely.') });
+      } else if (res.document.status === 'awaiting_cloud_ai') {
+        setBanner({
+          type: 'ok',
+          text: 'Stored safely without calling Gemini automatically. Connect your MacBook Local Processor or click "Run Cloud Gemini Fallback" below to consent to cloud AI.',
+        });
       } else {
-        const modeNote = res.extraction?.extraction_mode === 'deterministic' ? ' (deterministic Excel engine · 0 AI tokens)' : '';
+        const modeNote = res.extraction?.extraction_mode === 'deterministic' ? ' (deterministic · 0 AI tokens)' : '';
         setBanner({
           type: 'ok',
           text: `Document processed cleanly${modeNote}! Review extracted data below and click Confirm & Publish Live.`,
@@ -234,6 +364,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } finally {
       setUploading(false);
       setSlowUpload(false);
+      setUploadPhaseText('Extracting & Structuring...');
     }
   };
 
@@ -248,18 +379,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ? { doc_category: reviewCategory, timetable_entries: ttDrafts }
           : reviewCategory === 'exam_seating'
             ? { doc_category: reviewCategory, exam_seating_entries: examDrafts }
-            : { doc_category: reviewCategory, universal_records: universalDrafts }
+            : reviewCategory === 'academic_calendar'
+              ? { doc_category: reviewCategory, academic_calendar_entries: calDrafts }
+              : { doc_category: reviewCategory, universal_records: universalDrafts }
       );
       if (publishNow) {
         const pub = await api.publishDocument(reviewDoc.id, {
           replacePreviousExam: replacePrevExam,
           docCategory: reviewCategory,
         });
-        loadIntoReview(pub.document);
+        loadIntoReview(pub.document, geminiEstNote);
         setBanner({ type: 'ok', text: `"${reviewDoc.title}" is now published live to students!` });
       } else {
         const refreshed = await api.getDocumentDetail(reviewDoc.id);
-        loadIntoReview(refreshed);
+        loadIntoReview(refreshed, geminiEstNote);
         setBanner({ type: 'ok', text: 'Draft edits saved.' });
       }
       await fetchDocs();
@@ -267,6 +400,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setBanner({ type: 'err', text: (err as Error)?.message || 'Failed to save or publish.' });
     } finally {
       setSavingReview(false);
+    }
+  };
+
+  const handleExplicitGeminiFallback = async () => {
+    if (!reviewDoc) return;
+    setRunningGeminiFallback(true);
+    setBanner(null);
+    try {
+      const res = await api.runGeminiFallback(reviewDoc.id, { docCategory: reviewCategory }, setSlowUpload);
+      await fetchDocs();
+      await fetchUsageAndConfig();
+      loadIntoReview(res.document, null);
+      setBanner({
+        type: 'ok',
+        text: `Cloud Gemini fallback completed using ${res.extraction?.model_used || 'Gemini'}. Review records below before publishing.`,
+      });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', text: (err as Error)?.message || 'Cloud Gemini fallback failed.' });
+      await fetchDocs();
+    } finally {
+      setRunningGeminiFallback(false);
+      setSlowUpload(false);
     }
   };
 
@@ -476,11 +631,100 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* TAB 1: ADD DOCUMENT */}
         {tab === 'add' && (
-          <div className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 max-w-2xl">
-            <h2 className="font-display text-xl font-bold text-[#0B2252]">Upload University Document</h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Supports timetables, exam seating, notices, circulars, syllabi, calendars, slides, and scanned images. Clean Excel timetables parse deterministically with zero AI calls; you always review before publishing.
-            </p>
+          <div className="space-y-5 max-w-3xl">
+            {/* MacBook M1 Local Processor Connection Card */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`flex h-10 w-10 items-center justify-center rounded-2xl ${
+                      localPaired && localHealth?.running
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : localHealth?.running
+                          ? 'bg-amber-50 text-amber-700'
+                          : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    <Laptop className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-display text-sm font-bold text-[#0B2252]">
+                        MacBook M1 Local Processor
+                      </h3>
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                          localPaired && localHealth?.running
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            : localHealth?.running
+                              ? 'border-amber-200 bg-amber-50 text-amber-800'
+                              : 'border-slate-200 bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {localPaired && localHealth?.running
+                          ? 'Paired & Active (127.0.0.1:8765)'
+                          : localHealth?.running
+                            ? 'Running · Enter Pairing Token'
+                            : 'Offline'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {localHealth?.running
+                        ? `OCR: ${localHealth.ocr.apple_vision_available ? 'Apple Vision + ' : ''}${localHealth.ocr.tesseract_path ? 'Tesseract 5' : 'Unavailable'} · Ollama: ${localHealth.ollama.enabled ? localHealth.ollama.model : 'Disabled'} · Works in Chrome`
+                        : 'Start ./local_processor/start_local_processor.sh in Terminal (Chrome only) for offline OCR, .doc, and heavy PDF extraction with ₹0 AI cost. Existing published records stay live 24/7 even while your Mac is off.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => refreshLocalProcessor()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingLocal ? 'animate-spin' : ''}`} />
+                  Check Status
+                </button>
+              </div>
+
+              {localHealth?.running && (
+                <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                  <input
+                    type="password"
+                    value={pairingToken}
+                    onChange={(e) => setPairingToken(e.target.value)}
+                    placeholder="Paste terminal pairing token..."
+                    className="flex-1 min-w-[200px] rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-mono outline-none focus:border-[#0B2252]"
+                  />
+                  {localPaired ? (
+                    <button
+                      type="button"
+                      onClick={disconnectLocalProcessor}
+                      className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Disconnect ({pairedEmail.split('@')[0]})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => refreshLocalProcessor(pairingToken)}
+                      className="rounded-xl bg-[#0B2252] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#13316E] cursor-pointer"
+                    >
+                      Pair Browser Session
+                    </button>
+                  )}
+                  {localStatusNote && (
+                    <span className="text-xs text-slate-600">{localStatusNote}</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-8">
+              <h2 className="font-display text-xl font-bold text-[#0B2252]">Upload University Document</h2>
+              <p className="mt-1 text-sm text-slate-500">
+                {localPaired && localHealth?.running
+                  ? 'Local-First Mode active: files extract on your MacBook M1 first (Apple Vision + Tesseract + deterministic adapters), store privately in Neon Object Storage, and never spend Gemini tokens automatically.'
+                  : 'Deterministic Cloud Mode: clean timetables, seating CSV/XLSX, and readable PDFs/DOCX/PPTX parse without Gemini. Scanned PDFs/images pause safely in Awaiting AI Consent until you connect MacBook Local Processor or approve Cloud Gemini Fallback.'}
+              </p>
 
             <form onSubmit={handleUpload} className="mt-6 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -634,7 +878,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1.5">
-                  File (PDF, Word .docx, Excel .xlsx/.xls, CSV, PPTX, TXT, RTF, PNG/JPG/WebP — max 10 MB)
+                  File (PDF, Word .docx/.doc*, Excel .xlsx/.xls, CSV, PPTX, TXT, RTF, PNG/JPG/WebP — max 10 MB)
                 </label>
                 <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 px-4 py-7 text-center transition hover:border-[#0B2252]">
                   <FileSpreadsheet className="h-7 w-7 text-[#0B2252] mb-2" />
@@ -642,11 +886,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {selectedFile ? selectedFile.name : 'Click to choose university document'}
                   </span>
                   <span className="mt-1 text-xs text-slate-400">
-                    Stored privately — SHA-256 duplicate protection enabled
+                    *Legacy .doc requires Local Mac Processor; export .ppt to .pptx or .pdf. Stored privately in Neon Object Storage.
                   </span>
                   <input
                     type="file"
-                    accept=".pdf,.docx,.txt,.rtf,.xlsx,.xls,.csv,.pptx,.png,.jpg,.jpeg,.webp"
+                    accept=".pdf,.docx,.doc,.txt,.rtf,.xlsx,.xls,.csv,.pptx,.png,.jpg,.jpeg,.webp"
                     className="hidden"
                     onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
                   />
@@ -665,9 +909,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#0B2252] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#13316E] disabled:opacity-60 cursor-pointer"
               >
                 {uploading && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>{uploading ? 'Extracting & Structuring...' : 'Upload & Extract Structured Data'}</span>
+                <span>{uploading ? uploadPhaseText : localPaired && localHealth?.running ? 'Process Locally on Mac & Stage Draft' : 'Upload & Extract Deterministically'}</span>
               </button>
             </form>
+          </div>
           </div>
         )}
 
@@ -701,6 +946,115 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="p-10 text-center text-sm text-slate-500">
                 No documents uploaded in this section yet. Use <strong>Add Document</strong> to upload one.
               </div>
+            ) : reviewCategory === 'academic_calendar' ? (
+              <div className="space-y-3">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="p-2">Event Title</th>
+                        <th className="p-2">Type</th>
+                        <th className="p-2">Start Date</th>
+                        <th className="p-2">End Date</th>
+                        <th className="p-2">Details</th>
+                        <th className="p-2"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {calDrafts.map((row, idx) => (
+                        <tr key={row.id || idx} className={row.needs_review ? 'bg-amber-50/70' : ''}>
+                          <td className="p-1.5">
+                            <input
+                              value={row.event_title}
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, event_title: e.target.value } : r))
+                                )
+                              }
+                              className="w-52 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.event_type}
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, event_type: e.target.value } : r))
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.start_date || ''}
+                              placeholder="YYYY-MM-DD"
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, start_date: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-28 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.end_date || ''}
+                              placeholder="YYYY-MM-DD"
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, end_date: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-28 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.details || ''}
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, details: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-48 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setCalDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                              className="text-red-500 hover:text-red-700 cursor-pointer"
+                              title="Remove event"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCalDrafts((prev) => [
+                        ...prev,
+                        {
+                          event_title: '',
+                          event_type: 'academic',
+                          start_date: null,
+                          end_date: null,
+                          details: null,
+                          needs_review: false,
+                        },
+                      ])
+                    }
+                    className="mt-2 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    + Add Calendar Event
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="divide-y divide-slate-100">
                 {visibleDocs.map((doc) => (
@@ -721,6 +1075,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <p className="text-xs text-slate-500">
                         {doc.original_filename} · {(doc.file_size_bytes / 1024).toFixed(1)} KB ·{' '}
                         {doc.doc_category.replace(/_/g, ' ')}
+                        {doc.processing_source ? ` · ${doc.processing_source}` : ''}
+                        {doc.storage_provider ? ` · ${doc.storage_provider}` : ''}
                         {typeof doc.entry_count === 'number' ? ` · ${doc.entry_count} records` : ''}
                         {typeof doc.chunk_count === 'number' ? ` · ${doc.chunk_count} chunks` : ''}
                         {' · Uploaded '}
@@ -782,6 +1138,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {reviewDoc.summary_text && (
                   <p className="text-xs text-slate-600 mt-1">{reviewDoc.summary_text}</p>
                 )}
+                <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-slate-600">
+                  {reviewDoc.processing_source && (
+                    <span className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-0.5">
+                      <Cpu className="h-3 w-3" /> {reviewDoc.processing_source}
+                    </span>
+                  )}
+                  {reviewDoc.storage_provider && (
+                    <span className="rounded-lg bg-slate-100 px-2 py-0.5">
+                      Storage: {reviewDoc.storage_provider}
+                    </span>
+                  )}
+                  {typeof reviewDoc.page_or_sheet_count === 'number' && (
+                    <span className="rounded-lg bg-slate-100 px-2 py-0.5">
+                      Pages/Sheets: {reviewDoc.page_or_sheet_count}
+                    </span>
+                  )}
+                  {typeof reviewDoc.extracted_chars === 'number' && (
+                    <span className="rounded-lg bg-slate-100 px-2 py-0.5">
+                      Digital chars: {reviewDoc.extracted_chars.toLocaleString()}
+                    </span>
+                  )}
+                  {typeof reviewDoc.ocr_chars === 'number' && reviewDoc.ocr_chars > 0 && (
+                    <span className="rounded-lg bg-blue-50 text-blue-800 px-2 py-0.5">
+                      OCR chars: {reviewDoc.ocr_chars.toLocaleString()}
+                      {reviewDoc.ocr_confidence_avg !== null && reviewDoc.ocr_confidence_avg !== undefined
+                        ? ` (${reviewDoc.ocr_confidence_avg}% avg conf)`
+                        : ''}
+                    </span>
+                  )}
+                  {typeof reviewDoc.processing_duration_ms === 'number' && reviewDoc.processing_duration_ms > 0 && (
+                    <span className="rounded-lg bg-slate-100 px-2 py-0.5">
+                      Time: {reviewDoc.processing_duration_ms} ms
+                    </span>
+                  )}
+                </div>
+                {reviewDoc.unreadable_sections && reviewDoc.unreadable_sections.length > 0 && (
+                  <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <strong>Flagged / Unreadable Sections ({reviewDoc.unreadable_sections.length}):</strong>{' '}
+                    {reviewDoc.unreadable_sections
+                      .map((u) => `${u.location || 'Section'}: ${u.reason || 'Verify'}`)
+                      .join(' · ')}
+                  </div>
+                )}
                 {reviewDoc.job?.warnings?.length ? (
                   <p className="text-xs text-amber-800 mt-1">
                     Warnings: {reviewDoc.job.warnings.join(' | ')}
@@ -809,6 +1208,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             </div>
+
+            {(reviewDoc.status === 'awaiting_cloud_ai' || geminiEstNote) && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-purple-200 bg-purple-50/70 px-4 py-3 text-xs text-purple-950">
+                <div className="space-y-0.5 max-w-2xl">
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <Sparkles className="h-3.5 w-3.5 text-purple-700" />
+                    Optional Cloud Gemini Fallback (Explicit Admin Consent Required)
+                  </p>
+                  <p className="text-purple-800">
+                    {geminiEstNote ||
+                      reviewDoc.error_message ||
+                      'Saptha AI never calls Gemini automatically on uploads. Approve below only if you want Gemini to analyze or structure this document.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={runningGeminiFallback}
+                  onClick={handleExplicitGeminiFallback}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-purple-700 px-3.5 py-2 font-semibold text-white hover:bg-purple-800 disabled:opacity-60 cursor-pointer"
+                >
+                  {runningGeminiFallback && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{runningGeminiFallback ? 'Running Gemini...' : 'Run Cloud Gemini Fallback'}</span>
+                </button>
+              </div>
+            )}
 
             {reviewCategory === 'timetable' ? (
               <div className="space-y-3">
@@ -1175,6 +1599,115 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                 </div>
               </div>
+            ) : reviewCategory === 'academic_calendar' ? (
+              <div className="space-y-3">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="p-2">Event Title</th>
+                        <th className="p-2">Type</th>
+                        <th className="p-2">Start Date</th>
+                        <th className="p-2">End Date</th>
+                        <th className="p-2">Details</th>
+                        <th className="p-2"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {calDrafts.map((row, idx) => (
+                        <tr key={row.id || idx} className={row.needs_review ? 'bg-amber-50/70' : ''}>
+                          <td className="p-1.5">
+                            <input
+                              value={row.event_title}
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, event_title: e.target.value } : r))
+                                )
+                              }
+                              className="w-52 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.event_type}
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, event_type: e.target.value } : r))
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.start_date || ''}
+                              placeholder="YYYY-MM-DD"
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, start_date: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-28 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.end_date || ''}
+                              placeholder="YYYY-MM-DD"
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, end_date: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-28 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.details || ''}
+                              onChange={(e) =>
+                                setCalDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, details: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-48 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setCalDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                              className="text-red-500 hover:text-red-700 cursor-pointer"
+                              title="Remove event"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCalDrafts((prev) => [
+                        ...prev,
+                        {
+                          event_title: '',
+                          event_type: 'academic',
+                          start_date: null,
+                          end_date: null,
+                          details: null,
+                          needs_review: false,
+                        },
+                      ])
+                    }
+                    className="mt-2 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    + Add Calendar Event
+                  </button>
+                </div>
+              </div>
             ) : (
               <div className="space-y-3">
                 <div className="overflow-x-auto">
@@ -1282,6 +1815,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
 
+            {reviewDoc.extracted_tables && reviewDoc.extracted_tables.length > 0 && (
+              <div className="border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowTables((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B2252] cursor-pointer"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  {showTables ? 'Hide' : 'Preview'} Extracted Tables ({reviewDoc.extracted_tables.length})
+                </button>
+                {showTables && (
+                  <div className="mt-2 max-h-56 overflow-y-auto space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-3 text-xs">
+                    {reviewDoc.extracted_tables.map((t, tIdx) => (
+                      <div key={tIdx} className="rounded-xl bg-white p-2.5 border border-slate-200/70">
+                        <p className="font-semibold text-[#0B2252] mb-1">
+                          Table #{tIdx + 1}
+                          {t.source_sheet ? ` · Sheet ${t.source_sheet}` : ''}
+                          {t.source_page ? ` · Page ${t.source_page}` : ''}
+                          {typeof t.row_count === 'number' ? ` (${t.row_count} rows)` : ''}
+                        </p>
+                        {(t.rows || []).slice(0, 6).map((r, rIdx) => (
+                          <p key={rIdx} className="font-mono text-[11px] text-slate-600 truncate">
+                            {r.join(' | ')}
+                          </p>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {reviewDoc.chunks && reviewDoc.chunks.length > 0 && (
               <div className="border-t border-slate-100 pt-3">
                 <button
@@ -1299,6 +1864,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <p className="font-semibold text-[#0B2252]">
                           Chunk #{c.chunk_index + 1}
                           {c.heading ? ` · ${c.heading}` : ''}
+                          {c.extraction_method ? ` · ${c.extraction_method}` : ''}
+                          {c.ocr_confidence !== null && c.ocr_confidence !== undefined ? ` (${c.ocr_confidence}% OCR)` : ''}
                           {c.source_page ? ` · Page ${c.source_page}` : ''}
                           {c.source_slide ? ` · Slide ${c.source_slide}` : ''}
                           {c.source_sheet ? ` · Sheet ${c.source_sheet}` : ''}
@@ -1308,6 +1875,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                     ))}
                   </div>
+                )}
+              </div>
+            )}
+
+            {reviewDoc.raw_extracted_text && (
+              <div className="border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowRawText((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 cursor-pointer"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  {showRawText ? 'Hide' : 'Preview'} Raw Extracted Transcript ({reviewDoc.raw_extracted_text.length.toLocaleString()} chars)
+                </button>
+                {showRawText && (
+                  <pre className="mt-2 max-h-52 overflow-y-auto whitespace-pre-wrap rounded-2xl border border-slate-200 bg-slate-50 p-3 text-[11px] font-mono text-slate-700">
+                    {reviewDoc.raw_extracted_text.slice(0, 6000)}
+                  </pre>
                 )}
               </div>
             )}

@@ -1,5 +1,7 @@
 import { getFreshIdToken } from './firebase';
+import type { LocalProcessResult } from './localProcessor';
 import type {
+  AcademicCalendarEntry,
   AskResponse,
   AuthMeResponse,
   DocCategory,
@@ -132,6 +134,39 @@ export const api = {
     );
   },
 
+  ingestLocalDocument(
+    file: File,
+    title: string,
+    extraction: LocalProcessResult,
+    onSlow?: (s: boolean) => void
+  ) {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('title', title);
+    form.append('extraction_json', JSON.stringify(extraction));
+    return apiRequest<{ document: DocumentDetail; extraction: Record<string, unknown> }>(
+      '/api/admin/documents/ingest-local',
+      { method: 'POST', body: form },
+      onSlow,
+      UPLOAD_TIMEOUT_MS
+    );
+  },
+
+  runGeminiFallback(
+    docId: string,
+    options: { docCategory?: DocCategory } = {},
+    onSlow?: (s: boolean) => void
+  ) {
+    const params = new URLSearchParams({ confirm: 'true' });
+    if (options.docCategory) params.set('doc_category', options.docCategory);
+    return apiRequest<{ document: DocumentDetail; extraction: Record<string, unknown> }>(
+      `/api/admin/documents/${docId}/gemini-fallback?${params.toString()}`,
+      { method: 'POST' },
+      onSlow,
+      UPLOAD_TIMEOUT_MS
+    );
+  },
+
   reprocessDocument(docId: string, onSlow?: (s: boolean) => void) {
     return apiRequest<{ document: DocumentDetail; extraction: Record<string, unknown> }>(
       `/api/admin/documents/${docId}/reprocess`,
@@ -151,6 +186,7 @@ export const api = {
       doc_category?: DocCategory;
       timetable_entries?: TimetableEntry[];
       exam_seating_entries?: ExamSeatingEntry[];
+      academic_calendar_entries?: AcademicCalendarEntry[];
       universal_records?: UniversalRecordEntry[];
     }
   ) {

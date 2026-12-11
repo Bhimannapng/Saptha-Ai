@@ -287,7 +287,7 @@ def test_universal_document_end_to_end_lifecycle(test_env) -> None:
     assert ask.json()["source_type"] == "hybrid"
     assert any(r["title"] == "DS Syllabus" for r in ask.json()["references"])
 
-    # Scanned image OCR route end-to-end
+    # Scanned image upload waits in awaiting_cloud_ai (0 silent Gemini calls) until explicit fallback opt-in
     up_img = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
@@ -295,4 +295,12 @@ def test_universal_document_end_to_end_lifecycle(test_env) -> None:
         files={"file": ("notice.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png")},
     )
     assert up_img.status_code == 200
-    assert up_img.json()["document"]["chunks"][0]["chunk_text"].startswith("OCR Extracted Notice")
+    img_doc_id = up_img.json()["document"]["id"]
+    assert up_img.json()["document"]["status"] == "awaiting_cloud_ai"
+    assert up_img.json()["extraction"]["gemini_recommendation"]["recommended"] is True
+
+    # Explicit Cloud Gemini fallback opt-in runs Vision OCR cleanly
+    ocr_fb = client.post(f"/api/admin/documents/{img_doc_id}/gemini-fallback?confirm=true", headers=admin_h)
+    assert ocr_fb.status_code == 200
+    assert ocr_fb.json()["document"]["status"] == "review_ready"
+    assert ocr_fb.json()["document"]["chunks"][0]["chunk_text"].startswith("OCR Extracted Notice")

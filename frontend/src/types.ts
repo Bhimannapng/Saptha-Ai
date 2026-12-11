@@ -25,6 +25,7 @@ export type DocumentStatus =
   | 'structuring'
   | 'validating_records'
   | 'processing'
+  | 'awaiting_cloud_ai'
   | 'review_ready'
   | 'published'
   | 'failed'
@@ -101,6 +102,14 @@ export interface DocumentSummary {
   file_format?: string | null;
   summary_text?: string | null;
   classification_confidence?: string | null;
+  storage_provider?: string | null;
+  storage_key?: string | null;
+  processing_source?: string | null;
+  page_or_sheet_count?: number | null;
+  extracted_chars?: number | null;
+  ocr_chars?: number | null;
+  ocr_confidence_avg?: number | null;
+  processing_duration_ms?: number | null;
   file_size_bytes: number;
   status: DocumentStatus;
   error_message?: string | null;
@@ -178,6 +187,24 @@ export interface UniversalRecordEntry {
   review_note?: string | null;
 }
 
+export interface AcademicCalendarEntry {
+  id?: string;
+  event_title: string;
+  event_type: string;
+  start_date?: string | null;
+  end_date?: string | null;
+  branch?: string | null;
+  semester?: number | null;
+  details?: string | null;
+  source_sheet?: string | null;
+  source_page?: number | null;
+  source_row?: number | null;
+  source_cell?: string | null;
+  confidence?: string;
+  needs_review: boolean;
+  review_note?: string | null;
+}
+
 export interface DocumentChunkPreview {
   id: string;
   chunk_index: number;
@@ -187,6 +214,8 @@ export interface DocumentChunkPreview {
   source_slide?: number | null;
   source_row?: number | null;
   source_cell?: string | null;
+  extraction_method?: string | null;
+  ocr_confidence?: number | null;
   chunk_text: string;
 }
 
@@ -199,7 +228,16 @@ export interface DocumentDetail extends DocumentSummary {
     flagged_count: number;
     warnings: string[];
   } | null;
+  unreadable_sections?: Array<{ location?: string; reason?: string }>;
+  extracted_tables?: Array<{
+    source_sheet?: string;
+    source_page?: number;
+    row_count?: number;
+    rows?: string[][];
+  }>;
+  raw_extracted_text?: string | null;
   entries: (TimetableEntry | ExamSeatingEntry)[];
+  academic_calendar_entries?: AcademicCalendarEntry[];
   universal_records?: UniversalRecordEntry[];
   chunks?: DocumentChunkPreview[];
 }

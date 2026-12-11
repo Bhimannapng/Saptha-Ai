@@ -136,6 +136,21 @@ class Settings(BaseSettings):
     srn_regex: str = r"^\d{2}SUU[A-Z]{2,8}\d{3,4}$"
     environment: str = "development"
     usd_to_inr_rate: float = 93.0
+    aws_access_key_id: str = ""
+    aws_secret_access_key: str = ""
+    aws_endpoint_url_s3: str = ""
+    aws_region: str = "ap-southeast-1"
+    s3_bucket_name: str = "saptha-ai-docs"
+
+    @property
+    def has_s3_storage(self) -> bool:
+        """Return True when Neon / S3-compatible private object storage is configured."""
+        return bool(
+            self.aws_access_key_id.strip()
+            and self.aws_secret_access_key.strip()
+            and self.aws_endpoint_url_s3.strip()
+            and self.s3_bucket_name.strip()
+        )
 
     @property
     def admin_emails(self) -> set[str]:

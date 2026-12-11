@@ -358,8 +358,52 @@ def answer_question(
             section=profile["section"],
         )
 
-    # Check if student explicitly asks about uploaded university docs/schedules/holidays when DB has nothing matching
+    # Check deterministic Academic Calendar fast path before spending Gemini tokens
     q_low = question.lower()
+    cal_recs = [r for r in universal_ctx.get("records", []) if r.get("record_type") == "academic_calendar"]
+    if cal_recs and any(
+        k in q_low
+        for k in (
+            "academic calendar",
+            "holiday",
+            "holidays",
+            "commencement",
+            "semester start",
+            "last working day",
+            "vacation",
+            "reopening",
+        )
+    ):
+        lines = [f"**Published Academic Calendar Events** ({profile['branch']} · Sem {profile['semester']}):"]
+        cal_refs: list[SourceReference] = []
+        seen_doc: set[str] = set()
+        for r in cal_recs[:10]:
+            dt = r.get("event_date") or "Date TBA"
+            det = r.get("details") or {}
+            ev_type = str(det.get("event_type") or "academic").upper() if isinstance(det, dict) else "ACADEMIC"
+            lines.append(f"- **{dt}** [{ev_type}] — {r.get('title')}")
+            did = str(r.get("document_id") or "")
+            if did and did not in seen_doc:
+                seen_doc.add(did)
+                cal_refs.append(
+                    SourceReference(
+                        document_id=did,
+                        title=r.get("document_title") or "Academic Calendar",
+                        doc_category="academic_calendar",
+                        version_number=int(r.get("version_number") or 1),
+                        source_location=f"Row {r['source_row']}" if r.get("source_row") else None,
+                    )
+                )
+        return AskResponse(
+            answer="\n".join(lines),
+            source_type="university_records",
+            used_ai=False,
+            model_used=None,
+            references=cal_refs,
+            ist_timestamp=tt_snapshot["ist_readable"],
+        )
+
+    # Check if student explicitly asks about uploaded university docs/schedules/holidays when DB has nothing matching
     asks_for_doc_facts = any(
         w in q_low
         for w in (

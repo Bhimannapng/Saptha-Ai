@@ -37,10 +37,10 @@ class InMemoryStorage:
     def save_bytes(self, document_id: str, data: bytes) -> None:
         self._blobs[document_id] = data
 
-    def get_bytes(self, document_id: str) -> bytes:
+    def get_bytes(self, document_id: str, storage_key: str | None = None) -> bytes:
         return self._blobs[document_id]
 
-    def delete_bytes(self, document_id: str) -> None:
+    def delete_bytes(self, document_id: str, storage_key: str | None = None) -> None:
         self._blobs.pop(document_id, None)
 
 
@@ -57,6 +57,7 @@ class InMemoryRepo:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.timetable_entries: list[dict[str, Any]] = []
         self.exam_seating_entries: list[dict[str, Any]] = []
+        self.academic_calendar_entries: list[dict[str, Any]] = []
         self.universal_records: list[dict[str, Any]] = []
         self.document_chunks: list[dict[str, Any]] = []
         self.usage_logs: list[dict[str, Any]] = []
@@ -126,6 +127,7 @@ class InMemoryRepo:
         uploaded_by: str,
         file_bytes: bytes,
         file_format: str | None = None,
+        processing_source: str = "cloud",
     ) -> dict[str, Any]:
         doc_id = str(uuid.uuid4())
         ver_id = str(uuid.uuid4())
@@ -139,6 +141,17 @@ class InMemoryRepo:
             "file_format": file_format,
             "summary_text": None,
             "classification_confidence": "high",
+            "storage_provider": "memory",
+            "storage_key": None,
+            "processing_source": processing_source,
+            "page_or_sheet_count": None,
+            "extracted_chars": 0,
+            "ocr_chars": 0,
+            "ocr_confidence_avg": None,
+            "unreadable_sections": [],
+            "extracted_tables": [],
+            "raw_extracted_text": "",
+            "processing_duration_ms": 0,
             "file_size_bytes": file_size_bytes,
             "sha256_hash": sha256_hash,
             "status": "uploaded",
@@ -339,6 +352,106 @@ class InMemoryRepo:
         )
         return {"entry_count": len(records), "chunk_count": c_cnt, "flagged_count": flagged}
 
+    def save_local_ingest_extraction(
+        self,
+        doc_id: str,
+        version_id: str,
+        doc_category: str,
+        classification_confidence: str,
+        summary_text: str,
+        processing_source: str,
+        page_or_sheet_count: int,
+        extracted_chars: int,
+        ocr_chars: int,
+        ocr_confidence_avg: float | None,
+        unreadable_sections: list[dict[str, Any]],
+        extracted_tables: list[dict[str, Any]],
+        raw_extracted_text: str,
+        processing_duration_ms: int,
+        warnings: list[str],
+        timetable_entries: list[dict[str, Any]],
+        exam_seating_entries: list[dict[str, Any]],
+        academic_calendar_entries: list[dict[str, Any]],
+        universal_records: list[dict[str, Any]],
+        chunks: list[dict[str, Any]],
+        ocr_engine_used: str | None = None,
+    ) -> dict[str, Any]:
+        self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
+        self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != version_id]
+        self.academic_calendar_entries = [e for e in self.academic_calendar_entries if e["version_id"] != version_id]
+        self.universal_records = [r for r in self.universal_records if r["version_id"] != version_id]
+        flagged = 0
+        entry_count = 0
+        if doc_category == "timetable" and timetable_entries:
+            res = self.save_timetable_extraction(
+                doc_id=doc_id,
+                version_id=version_id,
+                model_used=processing_source,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=0.0,
+                warnings=warnings,
+                entries=timetable_entries,
+                chunks=chunks,
+                summary_text=summary_text,
+            )
+            entry_count = res["entry_count"]
+            flagged = res["flagged_count"]
+        elif doc_category == "exam_seating" and exam_seating_entries:
+            res = self.save_exam_seating_extraction(
+                doc_id=doc_id,
+                version_id=version_id,
+                model_used=processing_source,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=0.0,
+                warnings=warnings,
+                entries=exam_seating_entries,
+                chunks=chunks,
+                summary_text=summary_text,
+            )
+            entry_count = res["entry_count"]
+            flagged = res["flagged_count"]
+        elif doc_category == "academic_calendar" and academic_calendar_entries:
+            for e in academic_calendar_entries:
+                if e.get("needs_review"):
+                    flagged += 1
+                self.academic_calendar_entries.append({**e, "id": str(uuid.uuid4()), "version_id": version_id, "is_active": False})
+            entry_count = len(academic_calendar_entries)
+        elif universal_records:
+            for r in universal_records:
+                if r.get("needs_review"):
+                    flagged += 1
+                self.universal_records.append({**r, "id": str(uuid.uuid4()), "version_id": version_id, "doc_category": doc_category, "is_active": False})
+            entry_count = len(universal_records)
+
+        c_cnt = self._save_chunks(doc_id, version_id, chunks)
+        self.jobs[doc_id] = {
+            "model_used": processing_source + (f" ({ocr_engine_used})" if ocr_engine_used else ""),
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "flagged_count": flagged,
+            "warnings": warnings,
+        }
+        self.documents[doc_id].update({
+            "doc_category": doc_category,
+            "classification_confidence": classification_confidence,
+            "summary_text": summary_text,
+            "processing_source": processing_source,
+            "page_or_sheet_count": page_or_sheet_count,
+            "extracted_chars": extracted_chars,
+            "ocr_chars": ocr_chars,
+            "ocr_confidence_avg": ocr_confidence_avg,
+            "unreadable_sections": unreadable_sections,
+            "extracted_tables": extracted_tables,
+            "raw_extracted_text": raw_extracted_text,
+            "processing_duration_ms": processing_duration_ms,
+            "status": "review_ready",
+            "error_message": None,
+        })
+        return {"entry_count": entry_count, "chunk_count": c_cnt, "flagged_count": flagged}
+
     def list_documents(self, doc_category: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         docs = list(self.documents.values())
         if doc_category:
@@ -366,12 +479,19 @@ class InMemoryRepo:
         ver = self.versions[d["version_id"]]
         if d["doc_category"] == "timetable":
             entries = [e for e in self.timetable_entries if e["version_id"] == ver["id"]]
+            cal_entries: list[dict[str, Any]] = []
             urecs = []
         elif d["doc_category"] == "exam_seating":
             entries = [e for e in self.exam_seating_entries if e["version_id"] == ver["id"]]
+            cal_entries = []
             urecs = []
+        elif d["doc_category"] == "academic_calendar":
+            entries = []
+            cal_entries = [e for e in self.academic_calendar_entries if e["version_id"] == ver["id"]]
+            urecs = [r for r in self.universal_records if r["version_id"] == ver["id"]]
         else:
             entries = []
+            cal_entries = []
             urecs = [r for r in self.universal_records if r["version_id"] == ver["id"]]
         chunks = [c for c in self.document_chunks if c["version_id"] == ver["id"]]
         return {
@@ -381,6 +501,7 @@ class InMemoryRepo:
             "published_at": ver["published_at"],
             "job": self.jobs.get(doc_id),
             "entries": entries,
+            "academic_calendar_entries": cal_entries,
             "universal_records": urecs,
             "chunks": chunks,
         }
@@ -394,6 +515,7 @@ class InMemoryRepo:
         exam_seating_entries: list[dict[str, Any]] | None,
         universal_records: list[dict[str, Any]] | None = None,
         new_doc_category: str | None = None,
+        academic_calendar_entries: list[dict[str, Any]] | None = None,
     ) -> None:
         effective = new_doc_category or doc_category
         if new_doc_category:
@@ -423,6 +545,12 @@ class InMemoryRepo:
                         "srn": e["srn"].replace(" ", "").upper(),
                         "is_active": False,
                     }
+                )
+        elif effective == "academic_calendar" and academic_calendar_entries is not None:
+            self.academic_calendar_entries = [e for e in self.academic_calendar_entries if e["version_id"] != version_id]
+            for e in academic_calendar_entries:
+                self.academic_calendar_entries.append(
+                    {**e, "id": e.get("id") or str(uuid.uuid4()), "version_id": version_id, "is_active": False}
                 )
         elif universal_records is not None:
             self.universal_records = [r for r in self.universal_records if r["version_id"] != version_id]
@@ -476,6 +604,9 @@ class InMemoryRepo:
                     e["is_active"] = True
                     e["needs_review"] = False
         else:
+            for e in self.academic_calendar_entries:
+                if e["version_id"] == ver_id:
+                    e["is_active"] = True
             for r in self.universal_records:
                 if r["version_id"] == ver_id:
                     r["is_active"] = True
@@ -495,9 +626,10 @@ class InMemoryRepo:
         ver_id = d["version_id"]
         self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != ver_id]
         self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != ver_id]
+        self.academic_calendar_entries = [e for e in self.academic_calendar_entries if e["version_id"] != ver_id]
         self.universal_records = [r for r in self.universal_records if r["version_id"] != ver_id]
         self.document_chunks = [c for c in self.document_chunks if c["version_id"] != ver_id]
-        self.storage.delete_bytes(doc_id)
+        self.storage.delete_bytes(doc_id, storage_key=d.get("storage_key"))
         return True
 
     def search_universal_context(self, query: str, branch: str, semester: int, section: str) -> dict[str, Any]:
@@ -513,7 +645,24 @@ class InMemoryRepo:
                 loc = f"Page {c['source_page']}" if c.get("source_page") else (f"Slide {c['source_slide']}" if c.get("source_slide") else None)
                 matched_chunks.append({"document_title": doc.get("title", "Doc"), "source_location": loc, "text": c["chunk_text"]})
                 sources.append({"document_id": c["document_id"], "title": doc.get("title", "Doc"), "doc_category": doc.get("doc_category", "unclassified"), "version_number": 1, "source_location": loc})
-        matched_records = [r for r in self.universal_records if r.get("is_active")]
+        cal_records = []
+        for e in self.academic_calendar_entries:
+            if e.get("is_active"):
+                ver = self.versions.get(e["version_id"], {})
+                doc_id = ver.get("document_id", "")
+                doc = self.documents.get(doc_id, {})
+                cal_records.append({
+                    "record_type": "academic_calendar",
+                    "title": e.get("event_title"),
+                    "event_date": str(e.get("start_date") or ""),
+                    "details": {"event_type": e.get("event_type"), "end_date": str(e.get("end_date") or "")},
+                    "summary_text": e.get("details") or e.get("event_title"),
+                    "source_row": e.get("source_row"),
+                    "document_id": doc_id,
+                    "document_title": doc.get("title", "Academic Calendar"),
+                    "version_number": 1,
+                })
+        matched_records = cal_records + [r for r in self.universal_records if r.get("is_active")]
         return {"records": matched_records, "chunks": matched_chunks, "sources": sources, "conflicts": []}
 
     def get_active_timetable_for_student(self, branch: str, semester: int, section: str) -> list[dict[str, Any]]:
@@ -565,8 +714,10 @@ class FakeAIEngine:
 
     def __init__(self, fail_mode: bool = False) -> None:
         self.fail_mode = fail_mode
+        self.calls = 0
 
     def extract_timetable(self, parsed: Any, branch_hint: str | None = None, semester_hint: int | None = None, section_hint: str | None = None) -> AIResult:
+        self.calls += 1
         if self.fail_mode:
             raise GeminiServiceError("Simulated Gemini API outage")
         return AIResult(
@@ -622,6 +773,7 @@ class FakeAIEngine:
         )
 
     def ocr_image_or_pdf(self, data: bytes, mime_type: str, filename: str) -> AIResult:
+        self.calls += 1
         if self.fail_mode:
             raise GeminiServiceError("Simulated Gemini OCR outage")
         return AIResult(
@@ -894,20 +1046,30 @@ def test_timetable_ist_time_math_and_gemini_failure_graceful(test_env):
     assert after["next_class"]["subject_name"] == "Data Structures"
     assert "Monday" in after["next_class_when"]
 
-    # Gemini failure during PDF timetable upload returns clean 502 and marks document failed
+    # 1. Default upload of scanned/blank PDF NEVER silently invokes Gemini -> awaiting_cloud_ai with 0 calls
     ai.fail_mode = True
     from pypdf import PdfWriter
     pdf_buf = io.BytesIO()
     pw = PdfWriter()
     pw.add_blank_page(width=200, height=200)
     pw.write(pdf_buf)
-    res = client.post(
+    res_pending = client.post(
         "/api/admin/documents/upload",
         headers=admin_h,
         data={"doc_category": "timetable", "title": "Outage Test"},
         files={"file": ("tt.pdf", pdf_buf.getvalue(), "application/pdf")},
     )
+    assert res_pending.status_code == 200
+    assert res_pending.json()["document"]["status"] == "awaiting_cloud_ai"
+    assert ai.calls == 0
+
+    # 2. Explicit Gemini fallback triggers Gemini call; outage returns clean 502 and marks failed
+    res = client.post(
+        f"/api/admin/documents/{res_pending.json()['document']['id']}/gemini-fallback?confirm=true",
+        headers=admin_h,
+    )
     assert res.status_code == 502
+    assert ai.calls == 1
     docs = client.get("/api/admin/documents", headers=admin_h).json()["documents"]
     assert any(d["title"] == "Outage Test" and d["status"] == "failed" for d in docs)
 

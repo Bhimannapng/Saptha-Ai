@@ -13,17 +13,18 @@ An intelligent university-specific AI platform for **Sapthagiri NPS University (
 - **Role-Based Google Login (Firebase Authentication):** Separate Student & Admin sign-in flows verified server-side via Firebase ID tokens and an explicit backend admin email allowlist (`ADMIN_EMAIL_ALLOWLIST`).
 - **Mandatory Student Profile Setup:** Collects Full Name, Branch (including CSE, AIML, AIDS, AI, DS, ECE, EEE, ME, CE, BCA, MCA, M.Tech), Semester (1–8), Branch-Linked Section (`01`–`35`, e.g., `CSE01`–`CSE35`, `CSEAI01`–`CSEAI35`, `CIVIL01`–`CIVIL35`), and validated SRN (e.g., `25SUUBECS0210`) before allowing access.
 - **Ask Saptha AI (Student Assistant):** Clean, mobile-first Installable PWA grounded in the student's branch, semester, section, and SRN with `Asia/Kolkata` time awareness, zero-token university domain guard, instant deterministic DB queries (next/current/first/last class, clock-time slots like `11 AM`, weekly timetable, exam seat), and universal FTS/JSONB document retrieval.
-- **Universal Document Intelligence & Admin Dashboard:** Accepts PDF, Word (`.docx`), Text (`.txt`), RTF (`.rtf`), Excel (`.xlsx`, `.xls`), CSV (`.csv`), PowerPoint (`.pptx`), and Images (`.png`, `.jpg`, `.jpeg`, `.webp`). Parses SNPSU multi-section Excel timetables deterministically with zero Gemini calls, provides auto-classification across 14 academic categories, SHA-256 duplicate protection, chunk preview with page/slide/sheet/row traceability, paginated draft review, and atomic version publishing.
+- **Universal Document Intelligence & Local-First Mac Processing:** Supports PDF, Word (`.docx` & macOS `.doc`), Text (`.txt`), RTF (`.rtf`), Excel (`.xlsx`, `.xls`), CSV (`.csv`), PowerPoint (`.pptx`), and Images (`.png`, `.jpg`, `.jpeg`, `.webp`). On MacBook Air M1, the optional `local_processor/` runs PyMuPDF, `pdfplumber`, macOS **Apple Vision** + Homebrew **Tesseract 5** OCR, `openpyxl`, `xlrd`, `python-docx`, `python-pptx`, and `/usr/bin/textutil` at `₹0` AI cost. On the cloud, clean Excel timetables, exam seating tables, academic calendars, and readable text docs parse deterministically with 0 Gemini calls, while scanned/ambiguous documents wait safely in `awaiting_cloud_ai` until Admin explicitly authorizes **Cloud Gemini Fallback**. Legacy `.ppt` files are rejected cleanly with `.pptx`/`.pdf` guidance.
 - **Exam Seating Intelligence:** SRN-exact seating lookup (`Room`, `Seat`, `Exam Date`, `Time`, `Subject`) with strict anti-hallucination guarantees and old-record archival.
 
 ---
 
 ## Tech Stack (₹0-First Architecture)
 - **Frontend:** React 18 + TypeScript + Vite + Tailwind CSS v4 (Installable PWA) → **Firebase Hosting** (`saptha-ai-snpsu.web.app`)
-- **Backend:** Python 3.13 + FastAPI (`google-genai`, `google-auth`, `psycopg`, `pypdf`, `openpyxl`, `xlrd`, `python-docx`, `python-pptx`, `striprtf`) → **Render Free** (`render.yaml`)
-- **Database & V1 Private Document Storage:** **Neon PostgreSQL** (Free Tier with `TSVECTOR` + `GIN` search index & `JSONB` universal records)
-- **Auth:** **Firebase Authentication** (Spark Plan, Google Sign-In)
-- **AI Engine:** **Gemini API** (`gemini-3.5-flash-lite` primary with strict `HttpOptions` timeout + fallback chain + Zero-Token Deterministic Excel Parser & Fast Paths)
+- **Cloud Backend:** Python 3.13 + FastAPI (`google-genai`, `google-auth`, `psycopg`, `boto3`, `pypdf`, `openpyxl`, `xlrd`, `python-docx`, `python-pptx`, `striprtf`) → **Render Free** (`render.yaml`)
+- **Local Admin Processor (`local_processor/`):** Python 3.13 + FastAPI running locally on Admin MacBook Air M1 (`127.0.0.1:8765`, idle RSS ~159 MB) using `pymupdf`, `pdfplumber`, `pandas`, `pyobjc-framework-Vision`, `pytesseract` (`tesseract 5.5.5`), `Pillow`, `openpyxl`, `xlrd`, `python-docx`, `python-pptx`, `/usr/bin/textutil`, and optional `Ollama` (`qwen2.5:1.5b`, disabled by default)
+- **Database & Private Object Storage:** **Neon PostgreSQL** (14 tables + `TSVECTOR`/`GIN` + `JSONB`) + **Neon Object Storage (S3)** private bucket (`saptha-ai-docs`, with legacy `BYTEA` fallback)
+- **Auth:** **Firebase Authentication** (Spark Plan, Google Sign-In) + Dual-Auth Ephemeral Pairing Token (`X-Local-Pairing-Token`) for local processing
+- **AI Engine:** **Gemini API** (`gemini-3.5-flash-lite` primary with explicit opt-in cloud fallback only + Zero-Token Deterministic Fast Paths)
 
 ---
 
@@ -46,7 +47,37 @@ cd backend
 .venv/bin/pytest -v
 ```
 
-### 2. Frontend
+### 2. Local Admin Processor (Admin MacBook M1 only — Students never install this)
+
+1. Install Tesseract OCR on macOS via Homebrew:
+```bash
+brew install tesseract
+```
+2. Create virtualenv & install Python dependencies (Apple Vision + PyMuPDF + Office + OCR):
+```bash
+cd local_processor
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env  # Optional (Ollama remains disabled by default)
+```
+3. Start & stop commands (loopback `127.0.0.1:8765` only — prints the per-session pairing token to paste into Chrome Admin Dashboard):
+```bash
+./local_processor/start_local_processor.sh
+./local_processor/stop_local_processor.sh
+```
+4. Run local processor unit tests:
+```bash
+cd local_processor
+.venv/bin/pytest -v
+```
+5. Optional Ollama small model (`qwen2.5:1.5b`, disabled by default to save 8 GB RAM):
+If desired later, install Ollama manually, pull `qwen2.5:1.5b`, and set `LOCAL_OLLAMA_ENABLED=true` in `local_processor/.env`. Leave disabled for minimal RAM/battery footprint.
+
+**Local Security & Browser Notes:**
+- Use **Google Chrome** to pair the hosted Admin Dashboard (`https://saptha-ai-snpsu.web.app`) with `http://127.0.0.1:8765` (Chrome Private Network Access headers are enforced alongside strict `Origin` checks, HMAC pairing token verification, Firebase Admin JWT verification for `bhimanna2006@gmail.com`, file magic-byte checks, and RAM-only extraction with automatic cleanup).
+- **Troubleshooting:** If Chrome shows the local processor offline, run `./local_processor/start_local_processor.sh` in Terminal and click **Check Status**, then paste the printed pairing token. Even when your Mac is switched off, the online student app keeps serving all published schedules, seating, calendars, and documents 24/7.
+
+### 3. Frontend
 ```bash
 cd frontend
 npm install
@@ -78,6 +109,14 @@ npm run build
 - `APP_TIMEZONE` — `Asia/Kolkata`
 - `MAX_UPLOAD_MB` — `10`
 - `SRN_REGEX` — `^\d{2}SUU[A-Z]{2,8}\d{3,4}$`
+- `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `S3_BUCKET_NAME` — Neon Object Storage private S3 bucket credentials (backend/Render only)
+
+### Local Processor (`local_processor/.env`)
+- `LOCAL_HOST` — `127.0.0.1`
+- `LOCAL_PORT` — `8765`
+- `ADMIN_EMAIL_ALLOWLIST` — `bhimanna2006@gmail.com`
+- `ALLOWED_ORIGINS` — `http://localhost:5173,https://saptha-ai-snpsu.web.app,https://saptha-ai-snpsu.firebaseapp.com`
+- `LOCAL_OLLAMA_ENABLED` — `false` (default; optional `qwen2.5:1.5b`)
 
 ### Frontend (`frontend/.env` / `.env.production`)
 - `VITE_API_BASE_URL` — Backend FastAPI base URL (`http://localhost:8000` locally, Render HTTPS URL in production)

@@ -1,7 +1,7 @@
 # Saptha AI — Project Memory
 
-Last Updated: 2026-12-10
-Status: V1 Deployed Live & Verified (₹0 Free Tier)
+Last Updated: 2026-12-11
+Status: Local-First Hybrid Document Intelligence + Neon Object Storage Implemented & Tested (₹0 Free Tier)
 
 ---
 
@@ -33,12 +33,9 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 - **Frontend:** React + TypeScript + Vite + Tailwind CSS v4 as an **Installable PWA** (`manifest.webmanifest`, `sw.js`, `icon-192.png`, `icon-512.png`), styled in SNPSU Navy (`#0B2252`) & Gold (`#B6915B`), hosted on **Firebase Hosting** (`https://saptha-ai-snpsu.web.app`).
 - **Backend:** Python **FastAPI** modular monolith (`backend/app`), hosted on **Render Free** (`render.yaml`).
 - **Database:** **Neon PostgreSQL** (Free Tier, ₹0 permanent, no credit card).
-- **File Storage (V1):** Original PDF/Excel/CSV bytes stored privately in PostgreSQL `document_files` (`BYTEA`) behind `StorageService` (`backend/app/services/storage.py`).
-- **AI Engine (Hybrid):** `google-genai` SDK (`vertexai=False`) with `HttpOptions(timeout=20000)`:
-  - Primary model: `gemini-3.5-flash-lite` (fastest verified free-tier model; fallback chain: `gemini-3.7-flash` -> `gemini-3.6-flash` -> `gemini-3.1-flash-lite`).
-  - Deterministic SNPSU Excel timetable extraction (`openpyxl`/`xlrd`) runs with **0 Gemini calls**; Gemini handles semantic/OCR/non-standard docs only.
-  - Domain Guard + Zero-Token Fast Path handles greetings, off-topic rejections, next/current/first/last class, specific clock-time lookups (`11 AM`), weekly timetables, and exam seating strictly from PostgreSQL.
-  - Universal Document Intelligence supports `.pdf`, `.docx`, `.txt`, `.rtf`, `.xlsx`, `.xls`, `.csv`, `.pptx`, `.png`, `.jpg`, `.jpeg`, `.webp` using pure-Python adapters + Gemini Vision OCR, storing chunks in `document_chunks` (`TSVECTOR` + `GIN`) and flexible structured rows in `university_records` (`JSONB`).
+- **Private Cloud Object Storage:** **Neon Object Storage** (S3-compatible private bucket `saptha-ai-docs` on `br-shy-king-bi8keuvz`, AWS `ap-southeast-1`, `force_path_style=true`) via provider-independent `StorageService` / `HybridStorageService` (`backend/app/services/storage.py`), keeping PostgreSQL `document_files` (`BYTEA`) strictly as a legacy read/delete fallback.
+- **Secure Local Admin Processing Service (`local_processor/`, `127.0.0.1:8765` only):** Runs on Admin MacBook Air M1 (8 GB RAM) to extract PDFs (PyMuPDF + pdfplumber), Office docs (`python-docx`, `python-pptx`, `openpyxl`, `xlrd`, `striprtf`, macOS `/usr/bin/textutil` for `.doc`), images/scanned PDFs (macOS **Apple Vision** primary OCR + Homebrew **Tesseract 5.5.5** secondary), and optional Ollama (`qwen2.5:1.5b`, disabled by default). Uses Chrome Private Network Access + Strict Origin Allowlist + Ephemeral 32-byte Pairing Token (`X-Local-Pairing-Token`) + Firebase Admin JWT (`bhimanna2006@gmail.com`). Legacy `.ppt` is rejected cleanly with export guidance.
+- **Strict Gemini Cost Control (`ai_engine.py`, `admin.py`):** **Zero automatic Gemini calls.** Default cloud uploads use deterministic local adapters; scanned/ambiguous documents enter `awaiting_cloud_ai` with token/cost estimates until Admin explicitly clicks **Run Cloud Gemini Fallback** (`POST /api/admin/documents/{doc_id}/gemini-fallback?confirm=true`). Student DB fast paths answer timetable, exam seating, academic calendar/holidays, greetings, and off-topic questions with **0 AI tokens**.
 
 ---
 
@@ -49,8 +46,10 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 - `POST /api/student/ask` — Grounded Ask Saptha AI (Zero-Token Fast Path + `gemini-3.5-flash-lite`)
 - `GET /api/student/timetable` & `GET /api/student/exam-seating` — Direct structured snapshots
 - `GET /api/admin/documents` — Paginated document list (admin-only)
-- `POST /api/admin/documents/upload` — Magic-byte validation, local parsing, Gemini structured extraction (admin-only)
-- `POST /api/admin/documents/{doc_id}/reprocess` — Re-extract stored document (admin-only)
+- `POST /api/admin/documents/upload` — Magic-byte validation, Neon S3 storage, deterministic extraction (zero auto-Gemini; sets `awaiting_cloud_ai` if AI/OCR is needed without local processor)
+- `POST /api/admin/documents/ingest-local` — Receives original document + MacBook M1 local extraction JSON, deduplicates by SHA-256, stores binary in Neon S3 & drafts in Postgres (`review_ready`)
+- `POST /api/admin/documents/{doc_id}/gemini-fallback?confirm=true` — Explicit admin opt-in endpoint to invoke Cloud Gemini OCR/classification/extraction
+- `POST /api/admin/documents/{doc_id}/reprocess` — Re-extract stored document from Neon S3 / legacy BYTEA (admin-only)
 - `GET /api/admin/documents/{doc_id}` — Detail & extracted rows (admin-only)
 - `PUT /api/admin/documents/{doc_id}/review` — Save admin inline edits (admin-only)
 - `POST /api/admin/documents/{doc_id}/publish` — Atomic version publish & archive superseded records (admin-only)
@@ -63,17 +62,18 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 ## 5. Database Structure
 1. `users` — Firebase UID, email, role (`student` | `admin`), timestamps.
 2. `student_profiles` — `full_name`, `branch`, `semester`, `section`, `srn` (unique), `admission_year`.
-3. `uploaded_documents` — metadata, `doc_category`, `sha256_hash`, `status`, `error_message`.
-4. `document_files` — `BYTEA` original bytes isolated from metadata queries.
+3. `uploaded_documents` — metadata, `doc_category`, `sha256_hash`, `storage_provider` (`neon_s3` / `postgres_bytea`), `storage_key`, `processing_source`, `page_or_sheet_count`, `extracted_chars`, `ocr_chars`, `ocr_confidence_avg`, `unreadable_sections` (`JSONB`), `extracted_tables` (`JSONB`), `raw_extracted_text`, `processing_duration_ms`, `status` (including `awaiting_cloud_ai`), `error_message`.
+4. `document_files` — Legacy `BYTEA` binary fallback table isolated from metadata queries.
 5. `document_versions` — versioned publication pointer (`is_active`).
 6. `document_processing_jobs` — model used, token counts, estimated cost, flagged count, warnings.
 7. `timetable_entries` — `branch` (`MAX_SECTIONS_PER_BRANCH=35`), `semester`, `section` (`CSE01`–`CSE35`), `day_of_week`, `subject_name`, `subject_code`, `start_time`, `end_time`, `classroom`, `faculty`, `source_sheet`, `source_row`, `source_cell`, review flags, `is_active`.
 8. `exam_seating_entries` — `exam_name`, `exam_date`, `start_time`, `end_time`, `srn`, `student_name`, `subject_name`, `room_number`, `seat_number`, `block_or_floor`, `source_sheet`, `source_row`, `source_cell`, review flags, `is_active`.
-9. `document_chunks` — extracted page/slide/sheet/row chunks (`heading`, `chunk_text`, `TSVECTOR` + `GIN` index) with full source traceability.
-10. `university_records` — flexible `JSONB` structured records (`record_type`, `title`, `branch`, `semester`, `section`, `event_date`, `details`, `summary_text`, source metadata) for notices, circulars, syllabi, calendars, assignments, rules, and faculty info.
-11. `ai_usage_logs` — per-call model, token usage, estimated USD cost, latency.
-12. `admin_audit_logs` — admin action audit trail.
-13. `system_config` — configurable SRN regex, valid branches/semesters/sections (`01`–`35`), and universal doc categories.
+9. `academic_calendar_entries` — relational academic dates/holidays (`event_title`, `event_type`, `start_date`, `end_date`, `branch`, `semester`, `details`, source references, review flags, `is_active`).
+10. `document_chunks` — extracted page/slide/sheet/row chunks (`heading`, `extraction_method`, `ocr_confidence`, `chunk_text`, `TSVECTOR` + `GIN` index) with full source traceability.
+11. `university_records` — flexible `JSONB` structured records (`record_type`, `title`, `branch`, `semester`, `section`, `event_date`, `details`, `summary_text`, source metadata).
+12. `ai_usage_logs` — per-call model, token usage, estimated USD cost, latency.
+13. `admin_audit_logs` — admin action audit trail.
+14. `system_config` — configurable SRN regex, valid branches/semesters/sections (`01`–`35`), and universal doc categories.
 
 ---
 
@@ -93,13 +93,20 @@ Status: V1 Deployed Live & Verified (₹0 Free Tier)
 - [x] Deployed production React PWA to Firebase Hosting (`https://saptha-ai-snpsu.web.app`)
 - [x] Verified live backend health (`status: ok`, `database: connected`), auth/CORS protection, PWA manifest/SW assets, and live Login UI rendering in browser
 - [x] Implemented Option A branch-linked `01`–`25` sections (`CSE01`–`CSE25`, `CSEAI01`–`CSEAI25`, `CIVIL01`–`CIVIL25`, etc.), updated Neon `academic_catalog`, re-ran tests (`10 passed`), and pushed/redeployed frontend & backend
+- [x] Upgraded storage to private **Neon Object Storage (S3)** bucket `saptha-ai-docs` behind `HybridStorageService` with non-destructive `academic_calendar_entries` and extraction audit schema enhancements in Neon PostgreSQL
+- [x] Built **MacBook M1 Local Processor (`local_processor/`)** with Homebrew `tesseract 5.5.5`, macOS Apple Vision primary OCR, `pymupdf`, `pdfplumber`, `openpyxl`, `xlrd`, `python-docx`, `python-pptx`, `striprtf`, `/usr/bin/textutil` (`.doc`), Chrome PNA + Pairing Token security, and disabled-by-default Ollama (`qwen2.5:1.5b`)
+- [x] Enforced strict **Zero Auto-Gemini Cost Controls** across backend and Admin Dashboard (`awaiting_cloud_ai` status + explicit `Run Cloud Gemini Fallback` button) and updated Admin UI with Local Processor pairing bar, Academic Calendar draft table, and extraction transparency previews
+- [x] Verified `backend/.venv/bin/pytest -v` (16 passed), `local_processor/.venv/bin/pytest -v` (2 passed), `frontend` TypeScript + Vite build, and 8 real-format live E2E runs (`xlsx` 808 timetable slots, digital `pdf`, scanned `pdf` via Apple Vision OCR 100% conf, `docx`, `pptx`, `csv`, `png` OCR 83.3% conf, `.doc` via `textutil`) into live Neon S3 + Neon Postgres with 0 Gemini extraction calls
 
 ### Next / Recommended User Check
-- [ ] Sign in interactively on `https://saptha-ai-snpsu.web.app` as Admin (`bhimanna2006@gmail.com`) to upload your first real SNPSU Timetable / Exam Seating PDF, and as a Student to test live Google OAuth end-to-end.
+- [ ] Start `./local_processor/start_local_processor.sh` when ready to process heavy PDFs/scanned notices or `.doc` files from Google Chrome (`https://saptha-ai-snpsu.web.app`).
+- [ ] Sign in interactively as Admin (`bhimanna2006@gmail.com`) in Chrome to upload, review, and publish your real SNPSU Timetable (`III_Time_Table_03_11_2026.xlsx`) and circulars.
 
 ---
 
-## 7. Known Issues & Notes
-- Live Gemini test showed `gemini-3.8-flash` and `gemini-4-hydrogen` returning temporary `503 UNAVAILABLE` high-demand errors; `GeminiAIEngine` automatically retried and fell back cleanly to `gemini-3.5-flash-lite` which succeeded with structured output.
-- macOS Python 3.13 requires `certifi` SSL bundle (`SSL_CERT_FILE` set automatically in `app/config.py`).
-- Live Neon PostgreSQL schema (all 11 tables) and CRUD operations verified against `muddy-smoke-15485439`; fast offline unit/API tests also run via `InMemoryRepo`.
+## 7. Known Issues & Limitations
+- **Browser compatibility for Local Processor:** Initial release supports **Google Chrome** (via Private Network Access) connecting to `http://127.0.0.1:8765`. Safari blocks `https://` -> `http://127.0.0.1` loopback requests without local HTTPS certificates (`mkcert`), which was deferred for a future phase.
+- **Legacy formats:** `.doc` requires the MacBook Local Processor (`/usr/bin/textutil` on macOS). Legacy binary `.ppt` is rejected cleanly; export to `.pptx` or `.pdf` first.
+- Live Gemini test showed `gemini-3.8-flash` and `gemini-4-hydrogen` returning temporary `503 UNAVAILABLE` high-demand errors; `GeminiAIEngine` falls back cleanly to `gemini-3.5-flash-lite` with `HttpOptions(timeout=20000)`.
+- macOS Python 3.13 requires `certifi` SSL bundle (`SSL_CERT_FILE` set automatically in `config.py`).
+- Live Neon PostgreSQL schema (all 14 tables) and Neon S3 round-trip verified against `muddy-smoke-15485439`.
