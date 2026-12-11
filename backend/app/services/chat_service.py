@@ -153,9 +153,10 @@ def _try_fast_path(
                 else (format_12h(row["start_time"]) if row.get("start_time") else "Time TBA")
             )
             room = row.get("room_number") or "Room TBA"
-            seat = row.get("seat_number") or "Seat TBA"
+            seat = row.get("seat_number")
             block = f" ({row['block_or_floor']})" if row.get("block_or_floor") else ""
-            lines.append(f"- **{subj}** — {date_str} | {time_str} | **Room:** {room}{block} | **Seat:** {seat}")
+            seat_part = f" | **Seat:** {seat}" if seat else " *(Room allotment)*"
+            lines.append(f"- **{subj}** — {date_str} | {time_str} | **Room:** {room}{block}{seat_part}")
         return "\n".join(lines), "university_records", exam_refs
 
     # 2. Current / next class query

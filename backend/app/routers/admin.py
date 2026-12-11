@@ -127,6 +127,7 @@ def _run_extraction(
     section_hint: str | None,
     exam_name_hint: str | None,
     allow_gemini_fallback: bool = False,
+    stored_tables: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic-first pipeline; NEVER invoke Gemini silently unless allow_gemini_fallback=True."""
     total_in_tok = 0
@@ -325,12 +326,15 @@ def _run_extraction(
             }
 
         if effective_category == "exam_seating":
+            seating_warnings: list[str] = []
             det_ex = extract_exam_seating_deterministically(
                 file_type=parsed.file_type,
                 data=raw_bytes,
                 text=parsed.text_representation,
                 srn_regex=repo.get_srn_regex(settings.srn_regex),
                 exam_name_hint=exam_name_hint,
+                stored_tables=stored_tables,
+                warnings_out=seating_warnings,
             )
             if det_ex:
                 repo.set_document_status(doc_id, "validating_records", None)
@@ -341,7 +345,7 @@ def _run_extraction(
                     input_tokens=total_in_tok,
                     output_tokens=total_out_tok,
                     estimated_cost_usd=total_cost,
-                    warnings=[],
+                    warnings=seating_warnings,
                     entries=det_ex,
                     chunks=chunk_dicts,
                     summary_text=f"Deterministically extracted {len(det_ex)} SRN seating assignment(s) with 0 AI tokens.",
@@ -351,7 +355,7 @@ def _run_extraction(
                     "detected_category": effective_category,
                     "extraction_mode": "deterministic",
                     "model_used": used_models[-1] if used_models else "deterministic_table",
-                    "warnings": [],
+                    "warnings": seating_warnings,
                 }
 
             if not allow_gemini_fallback:
@@ -368,6 +372,66 @@ def _run_extraction(
                     reason_msg="No explicit SRN seat rows matched deterministically. Process locally on MacBook M1 or click 'Run Cloud Gemini Fallback'.",
                     model_name=settings.gemini_extraction_model,
                 )
+
+            # Prefer compact ~300-token TableLayoutMap Gemini inference when tables exist (0 row hallucination).
+            layout_tables = list(stored_tables or [])
+            if not layout_tables and parsed.file_type in ("xlsx", "xls", "csv"):
+                from app.services.deterministic_records import _read_tabular_sheets
+                for s_name, s_rows in _read_tabular_sheets(parsed.file_type, raw_bytes):
+                    if s_rows:
+                        layout_tables.append({"source_sheet": s_name, "source_page": None, "start_row": 0, "rows": s_rows})
+
+            if layout_tables:
+                sample_rows = (layout_tables[0].get("rows") or [])[:12]
+                layout_ai = ai_engine.infer_exam_seating_layout(
+                    banner_text=(parsed.text_representation or "")[:1500],
+                    sample_rows=sample_rows,
+                )
+                total_in_tok += layout_ai.input_tokens
+                total_out_tok += layout_ai.output_tokens
+                total_cost += layout_ai.estimated_cost_usd
+                used_models.append(layout_ai.model_used)
+                repo.log_ai_usage(
+                    user_id=admin.user_id,
+                    feature="infer_exam_seating_layout",
+                    model=layout_ai.model_used,
+                    input_tokens=layout_ai.input_tokens,
+                    output_tokens=layout_ai.output_tokens,
+                    estimated_cost_usd=layout_ai.estimated_cost_usd,
+                    latency_ms=layout_ai.latency_ms,
+                )
+                mapped_warnings: list[str] = []
+                mapped_ex = extract_exam_seating_deterministically(
+                    file_type=parsed.file_type,
+                    data=raw_bytes,
+                    text=parsed.text_representation,
+                    srn_regex=repo.get_srn_regex(settings.srn_regex),
+                    exam_name_hint=exam_name_hint,
+                    stored_tables=stored_tables,
+                    warnings_out=mapped_warnings,
+                    custom_layout_map=layout_ai.data,
+                )
+                if mapped_ex:
+                    repo.set_document_status(doc_id, "validating_records", None)
+                    summary = repo.save_exam_seating_extraction(
+                        doc_id=doc_id,
+                        version_id=version_id,
+                        model_used=layout_ai.model_used,
+                        input_tokens=total_in_tok,
+                        output_tokens=total_out_tok,
+                        estimated_cost_usd=total_cost,
+                        warnings=mapped_warnings,
+                        entries=mapped_ex,
+                        chunks=chunk_dicts,
+                        summary_text=f"Mapped layout via {layout_ai.model_used} (~{layout_ai.input_tokens} in / {layout_ai.output_tokens} out tokens) and extracted {len(mapped_ex)} seating record(s).",
+                    )
+                    return {
+                        **summary,
+                        "detected_category": effective_category,
+                        "extraction_mode": "gemini_layout_map",
+                        "model_used": layout_ai.model_used,
+                        "warnings": mapped_warnings,
+                    }
 
             ai_res = ai_engine.extract_exam_seating(parsed=parsed, exam_name_hint=exam_name_hint)
             extracted = ai_res.data
@@ -840,6 +904,7 @@ def run_explicit_gemini_fallback(
         section_hint=section_hint,
         exam_name_hint=exam_name_hint,
         allow_gemini_fallback=True,
+        stored_tables=detail.get("extracted_tables"),
     )
     repo.log_admin_action(
         admin_uid=admin.firebase_uid,
@@ -897,6 +962,7 @@ def reprocess_document(
         section_hint=section_hint,
         exam_name_hint=exam_name_hint,
         allow_gemini_fallback=allow_gemini_fallback,
+        stored_tables=detail.get("extracted_tables"),
     )
     return {"document": repo.get_document_detail(doc_id), "extraction": extraction}
 

@@ -24,8 +24,9 @@ from striprtf.striprtf import rtf_to_text
 
 from app.config import LocalSettings
 from app.ocr_service import run_hybrid_ocr
-from app.ollama_helper import try_ollama_classify_or_summarize
+from app.ollama_helper import try_ollama_classify_or_summarize, try_ollama_infer_exam_layout
 from app.structured_mappers import (
+    apply_exam_seating_layout_map,
     clean_cell,
     extract_academic_calendar_records,
     extract_exam_seating_from_tables_and_text,
@@ -492,8 +493,25 @@ def process_document_locally(
             warnings.extend(tt.warnings)
     elif detected_cat == "exam_seating":
         exam_seating_entries = extract_exam_seating_from_tables_and_text(
-            extracted_tables, raw_extracted_text, settings.srn_regex, exam_name_hint
+            extracted_tables,
+            raw_extracted_text,
+            settings.srn_regex,
+            exam_name_hint,
+            warnings_out=warnings,
         )
+        if not exam_seating_entries and extracted_tables and settings.local_ollama_enabled:
+            sample_rows = (extracted_tables[0].get("rows") or [])[:12]
+            layout_map = try_ollama_infer_exam_layout(raw_extracted_text[:1200], sample_rows, settings)
+            if layout_map:
+                exam_seating_entries, map_warnings = apply_exam_seating_layout_map(
+                    tables=extracted_tables,
+                    layout_map=layout_map,
+                    srn_regex=settings.srn_regex,
+                    exam_name_hint=exam_name_hint,
+                )
+                for w in map_warnings:
+                    if w not in warnings:
+                        warnings.append(w)
         if not exam_seating_entries:
             warnings.append("No explicit SRN seat rows matched deterministically; review extracted tables/text or explicitly run Gemini fallback.")
     elif detected_cat == "academic_calendar":

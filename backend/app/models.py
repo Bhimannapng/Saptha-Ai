@@ -150,6 +150,29 @@ class TimetableExtractionResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class TableLayoutMap(BaseModel):
+    """Compact ~300-token layout mapping inferred by AI for non-standard tabular seating files."""
+
+    header_row_index: int | None = Field(default=None, description="0-based index of header row if present")
+    srn_col: int | None = Field(default=None, description="0-based column index containing SRNs/USNs")
+    room_col: int | None = Field(default=None, description="0-based column index for Room/Hall")
+    seat_col: int | None = Field(default=None, description="0-based column index for Seat/Bench")
+    name_col: int | None = Field(default=None, description="0-based column index for Student Name")
+    count_col: int | None = Field(default=None, description="0-based column index for student count")
+    section_col: int | None = Field(default=None, description="0-based column index for section/branch")
+    date_col: int | None = Field(default=None, description="0-based column index for exam date")
+    time_col: int | None = Field(default=None, description="0-based column index for exam time slot")
+    subject_col: int | None = Field(default=None, description="0-based column index for subject name")
+    subject_code_col: int | None = Field(default=None, description="0-based column index for subject code")
+    block_col: int | None = Field(default=None, description="0-based column index for block/floor")
+    exam_name: str | None = None
+    exam_date: str | None = Field(default=None, description="YYYY-MM-DD from banner if present")
+    start_time: str | None = Field(default=None, description="24h HH:MM from banner if present")
+    end_time: str | None = Field(default=None, description="24h HH:MM from banner if present")
+    subject_name: str | None = None
+    subject_code: str | None = None
+
+
 class ExamSeatingEntryExtracted(BaseModel):
     """Single exam seating record extracted from a document."""
 

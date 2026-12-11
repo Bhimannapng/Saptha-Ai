@@ -132,3 +132,11 @@ npm run build
 2. **Neon PostgreSQL:** Create a free Neon project at `console.neon.tech` and copy the `DATABASE_URL` (`?sslmode=require`).
 3. **Render Free Backend:** Push repository to GitHub → in Render Dashboard choose **New → Blueprint** using `render.yaml` → set secret env vars `DATABASE_URL` and `GEMINI_API_KEY` → deploy and copy the `https://*.onrender.com` URL.
 4. **Firebase Hosting Frontend:** Create `frontend/.env.production` with `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`, run `cd frontend && npm run build`, then run `firebase deploy --only hosting --project saptha-ai-snpsu`.
+
+---
+
+## Performance & Universal Extraction Highlights
+- **Zero-Token Self-Adapting Parser:** Dynamically inspects banner metadata, variable header rows (`0..15`), headerless continuation pages, merged rooms, SRN ranges, and `Count` audits across PDF, XLSX/XLS, and CSV without per-file code changes.
+- **Compact ~300-Token `TableLayoutMap` Fallback:** For exotic layouts when Admin explicitly triggers Cloud Gemini fallback (or opt-in local Ollama), AI identifies column indices only while Python parses all rows deterministically.
+- **Single-Roundtrip `UNNEST` Persistence:** Batch inserts across timetable, exam seating, calendar, universal records, and document chunks run via PostgreSQL `UNNEST(...)` array binds (~1.3s for 1,722 seating rows over remote TLS).
+- **Paginated Admin Review UI:** 40-row pagination, live SRN/subject/room search, room filter dropdown, and flagged-only filter in the Exam Seating draft editor.

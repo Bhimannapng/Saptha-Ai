@@ -269,3 +269,99 @@ def test_local_extraction_all_supported_formats_and_validation(local_client) -> 
     )
     assert r_ppt.status_code == 400
     assert ".pptx or .pdf" in r_ppt.json()["detail"]
+
+
+def _make_multipage_seating_pdf_bytes() -> bytes:
+    """Create a bordered 2-page PDF mimicking Page 1 banner+header & Page 2 headerless table + typo SRN."""
+    doc = pymupdf.open()
+
+    def draw_table_page(page, rows_spec: list[list[str]], col_xs: list[float], row_h: float = 34.0, top_y: float = 40.0):
+        for r_idx, row in enumerate(rows_spec):
+            y0 = top_y + r_idx * row_h
+            for c_idx, cell in enumerate(row):
+                x0, x1 = col_xs[c_idx], col_xs[c_idx + 1]
+                page.draw_rect(pymupdf.Rect(x0, y0, x1, y0 + row_h), color=(0, 0, 0), width=0.8)
+                page.insert_text((x0 + 4, y0 + 20), cell, fontsize=8.5)
+
+    p1 = doc.new_page(width=760, height=450)
+    col_xs = [30, 110, 170, 260, 730]
+    p1_rows = [
+        ["School of Engineering & Tech", "", "", "III - IA-II"],
+        ["Dept. of Computer Science", "Date: 11-12-2026", "", "25BECSE305"],
+        ["Room Allotment", "Time: 2:00 PM - 3:30 PM", "", "Database Management System"],
+        ["Room", "Count", "Sections", "SRNs"],
+        ["A309", "3", "3CSE04", "25SUUBECS0210, 25SUUBECS0211, 25SUUBECS0212"],
+    ]
+    draw_table_page(p1, p1_rows, col_xs)
+
+    # Page 2 deliberately has NO header row and includes college typo 255UUBECS1624
+    p2 = doc.new_page(width=760, height=450)
+    p2_rows = [
+        ["A604", "3", "3CSE10", "25SUUBECS1622, 25SUUBECS1623, 255UUBECS1624"],
+    ]
+    draw_table_page(p2, p2_rows, col_xs)
+
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
+def test_universal_exam_seating_banner_multipage_headerless_and_typo_audit(local_client) -> None:
+    from app.structured_mappers import extract_exam_seating_smart
+
+    client, tok = local_client
+    hdrs = {"Authorization": "Bearer valid-admin-jwt", "X-Local-Pairing-Token": tok}
+    pdf_bytes = _make_multipage_seating_pdf_bytes()
+
+    resp = client.post(
+        "/local/process",
+        headers=hdrs,
+        data={"doc_category": "exam_seating", "title": "IA 2 CSE Seating"},
+        files={"file": ("3rd_sem_seating.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    entries = body["exam_seating_entries"]
+    assert len(entries) == 6
+
+    e_0210 = next(e for e in entries if e["srn"] == "25SUUBECS0210")
+    assert e_0210["room_number"] == "A309"
+    assert e_0210["exam_date"] == "2026-12-11"
+    assert e_0210["start_time"] == "14:00"
+    assert e_0210["end_time"] == "15:30"
+    assert e_0210["subject_code"] == "25BECSE305"
+    assert e_0210["subject_name"] == "Database Management System"
+    assert e_0210["exam_name"] == "III - IA-II"
+    assert e_0210["needs_review"] is False
+
+    # Page 2 headerless continuation inherited banner & column map and flagged 255UUBECS1624 typo
+    e_typo = next(e for e in entries if e["srn"] == "255UUBECS1624")
+    assert e_typo["room_number"] == "A604"
+    assert e_typo["exam_date"] == "2026-12-11"
+    assert e_typo["end_time"] == "15:30"
+    assert e_typo["confidence"] == "low"
+    assert e_typo["needs_review"] is True
+    assert "typo" in (e_typo["review_note"] or "").lower()
+    assert any("255UUBECS1624" in w for w in body["warnings"])
+
+    # Also verify SRN range expansion + Count mismatch self-audit deterministically
+    rng_entries, rng_warnings = extract_exam_seating_smart(
+        tables=[{
+            "source_sheet": "Sheet1",
+            "start_row": 0,
+            "rows": [
+                ["Hall", "Strength", "Students"],
+                ["LH-101", "5", "25SUUBECS0001 - 25SUUBECS0004"],
+            ],
+        }],
+        text="",
+        srn_regex=r"^\d{2}[A-Z]{3,6}\d{3,4}[A-Z0-9]*$",
+    )
+    assert [e["srn"] for e in rng_entries] == [
+        "25SUUBECS0001",
+        "25SUUBECS0002",
+        "25SUUBECS0003",
+        "25SUUBECS0004",
+    ]
+    assert all(e["room_number"] == "LH-101" and e["needs_review"] is True for e in rng_entries)
+    assert any("Count=5" in w for w in rng_warnings)

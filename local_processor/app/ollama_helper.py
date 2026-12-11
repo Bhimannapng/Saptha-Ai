@@ -82,3 +82,44 @@ def try_ollama_classify_or_summarize(
     except Exception as exc:
         logger.warning("Optional Ollama call skipped/failed: %s", type(exc).__name__)
         return None
+
+
+def try_ollama_infer_exam_layout(
+    banner_text: str,
+    sample_rows: list[list[Any]],
+    settings: LocalSettings,
+) -> dict[str, Any] | None:
+    """Optionally ask opt-in qwen2.5:1.5b ONLY for a compact column index JSON map (~300 tokens)."""
+    if not settings.local_ollama_enabled:
+        return None
+    import json
+
+    prompt = (
+        "Identify the column index layout (0-based integers or null) and exam banner metadata from these sample table rows.\n"
+        "Respond strictly in JSON matching keys: header_row_index, srn_col, room_col, seat_col, name_col, "
+        "count_col, section_col, date_col, time_col, subject_col, subject_code_col, block_col, "
+        "exam_name, exam_date (YYYY-MM-DD or null), start_time (HH:MM or null), end_time (HH:MM or null), "
+        "subject_name, subject_code.\n\n"
+        f"Banner text:\n{banner_text[:1200]}\n\nSample rows:\n{json.dumps(sample_rows[:12], default=str)[:2000]}"
+    )
+    try:
+        r = httpx.post(
+            f"{settings.local_ollama_url.rstrip('/')}/api/generate",
+            json={
+                "model": settings.local_ollama_model,
+                "prompt": prompt,
+                "format": "json",
+                "stream": False,
+                "keep_alive": "60s",
+                "options": {"temperature": 0.0, "num_ctx": 2048},
+            },
+            timeout=25.0,
+        )
+        r.raise_for_status()
+        parsed = json.loads(r.json().get("response", "{}"))
+        if isinstance(parsed, dict):
+            return parsed
+        return None
+    except Exception as exc:
+        logger.warning("Optional Ollama layout inference skipped/failed: %s", type(exc).__name__)
+        return None

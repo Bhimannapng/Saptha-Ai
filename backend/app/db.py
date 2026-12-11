@@ -347,6 +347,142 @@ SCHEMA_DDL: list[str] = [
 ]
 
 
+_TIMETABLE_UNNEST_COLS: list[tuple[str, str]] = [
+    ("id", "uuid"),
+    ("version_id", "uuid"),
+    ("academic_term", "text"),
+    ("branch", "text"),
+    ("semester", "integer"),
+    ("section", "text"),
+    ("day_of_week", "integer"),
+    ("subject_name", "text"),
+    ("subject_code", "text"),
+    ("start_time", "time"),
+    ("end_time", "time"),
+    ("classroom", "text"),
+    ("faculty", "text"),
+    ("source_sheet", "text"),
+    ("source_row", "integer"),
+    ("source_cell", "text"),
+    ("confidence", "text"),
+    ("needs_review", "boolean"),
+    ("review_note", "text"),
+]
+
+_EXAM_SEATING_UNNEST_COLS: list[tuple[str, str]] = [
+    ("id", "uuid"),
+    ("version_id", "uuid"),
+    ("exam_name", "text"),
+    ("exam_date", "date"),
+    ("start_time", "time"),
+    ("end_time", "time"),
+    ("srn", "text"),
+    ("student_name", "text"),
+    ("subject_name", "text"),
+    ("subject_code", "text"),
+    ("room_number", "text"),
+    ("seat_number", "text"),
+    ("block_or_floor", "text"),
+    ("source_sheet", "text"),
+    ("source_row", "integer"),
+    ("source_cell", "text"),
+    ("confidence", "text"),
+    ("needs_review", "boolean"),
+    ("review_note", "text"),
+]
+
+_CALENDAR_UNNEST_COLS: list[tuple[str, str]] = [
+    ("id", "uuid"),
+    ("version_id", "uuid"),
+    ("event_title", "text"),
+    ("event_type", "text"),
+    ("start_date", "date"),
+    ("end_date", "date"),
+    ("branch", "text"),
+    ("semester", "integer"),
+    ("details", "text"),
+    ("source_sheet", "text"),
+    ("source_page", "integer"),
+    ("source_row", "integer"),
+    ("source_cell", "text"),
+    ("confidence", "text"),
+    ("needs_review", "boolean"),
+    ("review_note", "text"),
+]
+
+_UNIVERSAL_UNNEST_COLS: list[tuple[str, str]] = [
+    ("id", "uuid"),
+    ("version_id", "uuid"),
+    ("doc_category", "text"),
+    ("record_type", "text"),
+    ("title", "text"),
+    ("branch", "text"),
+    ("semester", "integer"),
+    ("section", "text"),
+    ("event_date", "text"),
+    ("details", "jsonb"),
+    ("summary_text", "text"),
+    ("source_sheet", "text"),
+    ("source_page", "integer"),
+    ("source_slide", "integer"),
+    ("source_row", "integer"),
+    ("source_cell", "text"),
+    ("confidence", "text"),
+    ("needs_review", "boolean"),
+    ("review_note", "text"),
+]
+
+_CHUNK_UNNEST_COLS: list[tuple[str, str]] = [
+    ("id", "uuid"),
+    ("document_id", "uuid"),
+    ("version_id", "uuid"),
+    ("chunk_index", "integer"),
+    ("heading", "text"),
+    ("source_sheet", "text"),
+    ("source_page", "integer"),
+    ("source_slide", "integer"),
+    ("source_row", "integer"),
+    ("source_cell", "text"),
+    ("extraction_method", "text"),
+    ("ocr_confidence", "double precision"),
+    ("chunk_text", "text"),
+    ("is_active", "boolean"),
+]
+
+
+def _bulk_insert_unnest(
+    cur: Any,
+    table: str,
+    cols_and_types: list[tuple[str, str]],
+    rows: list[tuple[Any, ...]],
+    trailing_const: dict[str, str] | None = None,
+) -> None:
+    """Insert batch rows in a single PostgreSQL UNNEST round-trip instead of N sequential statements."""
+    if not rows:
+        return
+    extra = trailing_const or {}
+    col_names = ", ".join([col for col, _ in cols_and_types] + list(extra.keys()))
+    placeholders = ", ".join(f"%s::{pg_type}[]" for _, pg_type in cols_and_types)
+    select_tail = (", " + ", ".join(extra.values())) if extra else ""
+    col_arrays: list[list[Any]] = []
+    for col_idx, (_col, pg_type) in enumerate(cols_and_types):
+        if pg_type == "jsonb":
+            arr = []
+            for r in rows:
+                v = r[col_idx]
+                if v is None or isinstance(v, str):
+                    arr.append(v)
+                elif hasattr(v, "obj"):
+                    arr.append(json.dumps(v.obj))
+                else:
+                    arr.append(json.dumps(v))
+            col_arrays.append(arr)
+        else:
+            col_arrays.append([r[col_idx] for r in rows])
+    sql = f"INSERT INTO {table} ({col_names}) SELECT *{select_tail} FROM UNNEST({placeholders})"
+    cur.execute(sql, tuple(col_arrays))
+
+
 def _serialize_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
     """Convert UUID/date/time/datetime values into JSON-friendly Python primitives."""
     if row is None:
@@ -744,17 +880,7 @@ class PostgresRepository:
         ]
         if params:
             with conn.cursor() as cur:
-                cur.executemany(
-                    """
-                    INSERT INTO document_chunks (
-                        id, document_id, version_id, chunk_index, heading,
-                        source_sheet, source_page, source_slide, source_row, source_cell,
-                        extraction_method, ocr_confidence, chunk_text, is_active
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    params,
-                )
+                _bulk_insert_unnest(cur, "document_chunks", _CHUNK_UNNEST_COLS, params)
         return len(params)
 
     def save_timetable_extraction(
@@ -819,18 +945,7 @@ class PostgresRepository:
                     for e in deduped
                 ]
                 with conn.cursor() as cur:
-                    cur.executemany(
-                        """
-                        INSERT INTO timetable_entries (
-                            id, version_id, academic_term, branch, semester, section, day_of_week,
-                            subject_name, subject_code, start_time, end_time, classroom, faculty,
-                            source_sheet, source_row, source_cell,
-                            confidence, needs_review, review_note, is_active
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                        """,
-                        rows_params,
-                    )
+                    _bulk_insert_unnest(cur, "timetable_entries", _TIMETABLE_UNNEST_COLS, rows_params, trailing_const={"is_active": "FALSE"})
             chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks or [], is_active=False)
             conn.execute(
                 """
@@ -923,18 +1038,7 @@ class PostgresRepository:
                     for e in deduped
                 ]
                 with conn.cursor() as cur:
-                    cur.executemany(
-                        """
-                        INSERT INTO exam_seating_entries (
-                            id, version_id, exam_name, exam_date, start_time, end_time,
-                            srn, student_name, subject_name, subject_code, room_number,
-                            seat_number, block_or_floor, source_sheet, source_row, source_cell,
-                            confidence, needs_review, review_note, is_active
-                        )
-                        VALUES (%s, %s, %s, %s::date, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                        """,
-                        rows_params,
-                    )
+                    _bulk_insert_unnest(cur, "exam_seating_entries", _EXAM_SEATING_UNNEST_COLS, rows_params, trailing_const={"is_active": "FALSE"})
             chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks or [], is_active=False)
             conn.execute(
                 """
@@ -1014,17 +1118,7 @@ class PostgresRepository:
                     for r in records
                 ]
                 with conn.cursor() as cur:
-                    cur.executemany(
-                        """
-                        INSERT INTO university_records (
-                            id, version_id, doc_category, record_type, title, branch, semester, section,
-                            event_date, details, summary_text, source_sheet, source_page, source_slide,
-                            source_row, source_cell, confidence, needs_review, review_note, is_active
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                        """,
-                        rec_params,
-                    )
+                    _bulk_insert_unnest(cur, "university_records", _UNIVERSAL_UNNEST_COLS, rec_params, trailing_const={"is_active": "FALSE"})
             chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks, is_active=False)
             conn.execute(
                 """
@@ -1131,17 +1225,7 @@ class PostgresRepository:
                     ))
                 if tt_params:
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO timetable_entries (
-                                id, version_id, academic_term, branch, semester, section, day_of_week,
-                                subject_name, subject_code, start_time, end_time, classroom, faculty,
-                                source_sheet, source_row, source_cell, confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                            """,
-                            tt_params,
-                        )
+                        _bulk_insert_unnest(cur, "timetable_entries", _TIMETABLE_UNNEST_COLS, tt_params, trailing_const={"is_active": "FALSE"})
                 entry_count = len(tt_params)
             elif doc_category == "exam_seating" and exam_seating_entries:
                 ex_params = []
@@ -1174,18 +1258,7 @@ class PostgresRepository:
                     ))
                 if ex_params:
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO exam_seating_entries (
-                                id, version_id, exam_name, exam_date, start_time, end_time,
-                                srn, student_name, subject_name, subject_code, room_number,
-                                seat_number, block_or_floor, source_sheet, source_row, source_cell,
-                                confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s::date, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                            """,
-                            ex_params,
-                        )
+                        _bulk_insert_unnest(cur, "exam_seating_entries", _EXAM_SEATING_UNNEST_COLS, ex_params, trailing_const={"is_active": "FALSE"})
                 entry_count = len(ex_params)
             elif doc_category == "academic_calendar" and academic_calendar_entries:
                 cal_params = []
@@ -1212,17 +1285,7 @@ class PostgresRepository:
                     ))
                 if cal_params:
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO academic_calendar_entries (
-                                id, version_id, event_title, event_type, start_date, end_date,
-                                branch, semester, details, source_sheet, source_page, source_row,
-                                source_cell, confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s, %s::date, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                            """,
-                            cal_params,
-                        )
+                        _bulk_insert_unnest(cur, "academic_calendar_entries", _CALENDAR_UNNEST_COLS, cal_params, trailing_const={"is_active": "FALSE"})
                 entry_count = len(cal_params)
             elif universal_records:
                 u_params = []
@@ -1252,17 +1315,7 @@ class PostgresRepository:
                     ))
                 if u_params:
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO university_records (
-                                id, version_id, doc_category, record_type, title, branch, semester, section,
-                                event_date, details, summary_text, source_sheet, source_page, source_slide,
-                                source_row, source_cell, confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
-                            """,
-                            u_params,
-                        )
+                        _bulk_insert_unnest(cur, "university_records", _UNIVERSAL_UNNEST_COLS, u_params, trailing_const={"is_active": "FALSE"})
                 entry_count = len(u_params)
 
             chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks, is_active=False)
@@ -1485,24 +1538,14 @@ class PostgresRepository:
                             e.get("source_sheet"),
                             e.get("source_row"),
                             e.get("source_cell"),
+                            e.get("confidence") or "high",
                             bool(e.get("needs_review", False)),
                             e.get("review_note"),
                         )
                         for e in timetable_entries
                     ]
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO timetable_entries (
-                                id, version_id, academic_term, branch, semester, section, day_of_week,
-                                subject_name, subject_code, start_time, end_time, classroom, faculty,
-                                source_sheet, source_row, source_cell,
-                                confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::time, %s::time, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
-                            """,
-                            params,
-                        )
+                        _bulk_insert_unnest(cur, "timetable_entries", _TIMETABLE_UNNEST_COLS, params, trailing_const={"is_active": "FALSE"})
             elif effective_category == "exam_seating" and exam_seating_entries is not None:
                 conn.execute("DELETE FROM exam_seating_entries WHERE version_id = %s", (version_id,))
                 if exam_seating_entries:
@@ -1524,24 +1567,14 @@ class PostgresRepository:
                             e.get("source_sheet"),
                             e.get("source_row"),
                             e.get("source_cell"),
+                            e.get("confidence") or "high",
                             bool(e.get("needs_review", False)),
                             e.get("review_note"),
                         )
                         for e in exam_seating_entries
                     ]
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO exam_seating_entries (
-                                id, version_id, exam_name, exam_date, start_time, end_time,
-                                srn, student_name, subject_name, subject_code, room_number,
-                                seat_number, block_or_floor, source_sheet, source_row, source_cell,
-                                confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s::date, %s::time, %s::time, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
-                            """,
-                            params,
-                        )
+                        _bulk_insert_unnest(cur, "exam_seating_entries", _EXAM_SEATING_UNNEST_COLS, params, trailing_const={"is_active": "FALSE"})
             elif effective_category == "academic_calendar" and academic_calendar_entries is not None:
                 conn.execute("DELETE FROM academic_calendar_entries WHERE version_id = %s", (version_id,))
                 if academic_calendar_entries:
@@ -1560,23 +1593,14 @@ class PostgresRepository:
                             e.get("source_page"),
                             e.get("source_row"),
                             e.get("source_cell"),
+                            e.get("confidence") or "high",
                             bool(e.get("needs_review", False)),
                             e.get("review_note"),
                         )
                         for e in academic_calendar_entries
                     ]
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO academic_calendar_entries (
-                                id, version_id, event_title, event_type, start_date, end_date,
-                                branch, semester, details, source_sheet, source_page, source_row,
-                                source_cell, confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s, %s::date, %s::date, %s, %s, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
-                            """,
-                            params,
-                        )
+                        _bulk_insert_unnest(cur, "academic_calendar_entries", _CALENDAR_UNNEST_COLS, params, trailing_const={"is_active": "FALSE"})
             elif universal_records is not None:
                 conn.execute("DELETE FROM university_records WHERE version_id = %s", (version_id,))
                 if universal_records:
@@ -1598,23 +1622,14 @@ class PostgresRepository:
                             e.get("source_slide"),
                             e.get("source_row"),
                             e.get("source_cell"),
+                            e.get("confidence") or "high",
                             bool(e.get("needs_review", False)),
                             e.get("review_note"),
                         )
                         for e in universal_records
                     ]
                     with conn.cursor() as cur:
-                        cur.executemany(
-                            """
-                            INSERT INTO university_records (
-                                id, version_id, doc_category, record_type, title, branch, semester, section,
-                                event_date, details, summary_text, source_sheet, source_page, source_slide,
-                                source_row, source_cell, confidence, needs_review, review_note, is_active
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, 'high', %s, %s, FALSE)
-                            """,
-                            params,
-                        )
+                        _bulk_insert_unnest(cur, "university_records", _UNIVERSAL_UNNEST_COLS, params, trailing_const={"is_active": "FALSE"})
             conn.execute(
                 "UPDATE uploaded_documents SET status = 'review_ready', updated_at = NOW() WHERE id = %s",
                 (doc_id,),

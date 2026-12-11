@@ -148,6 +148,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [ttFilterSection, setTtFilterSection] = useState('');
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [reviewPage, setReviewPage] = useState(0);
+  const [examSearch, setExamSearch] = useState('');
+  const [examRoomFilter, setExamRoomFilter] = useState('all');
+  const [examPage, setExamPage] = useState(0);
   const [showChunks, setShowChunks] = useState(false);
   const [showTables, setShowTables] = useState(false);
   const [showRawText, setShowRawText] = useState(false);
@@ -159,6 +162,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setTtFilterSection('');
     setFlaggedOnly(false);
     setReviewPage(0);
+    setExamSearch('');
+    setExamRoomFilter('all');
+    setExamPage(0);
     setShowChunks(false);
     setShowTables(false);
     setShowRawText(false);
@@ -1357,33 +1363,116 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                 </div>
               </div>
-            ) : reviewCategory === 'exam_seating' ? (
+            ) : reviewCategory === 'exam_seating' ? (() => {
+              const EXAM_PAGE_SIZE = 40;
+              const roomCounts = new Map<string, number>();
+              let flaggedExamCount = 0;
+              for (const row of examDrafts) {
+                const rm = (row.room_number || '').trim();
+                if (rm) roomCounts.set(rm, (roomCounts.get(rm) || 0) + 1);
+                if (row.needs_review) flaggedExamCount += 1;
+              }
+              const sortedRooms = Array.from(roomCounts.keys()).sort((a, b) => a.localeCompare(b));
+              const q = examSearch.trim().toLowerCase();
+              const filteredExamIndices: number[] = [];
+              examDrafts.forEach((row, idx) => {
+                if (flaggedOnly && !row.needs_review) return;
+                if (examRoomFilter !== 'all' && (row.room_number || '').trim() !== examRoomFilter) return;
+                if (q) {
+                  const hay = [
+                    row.srn,
+                    row.student_name || '',
+                    row.exam_name || '',
+                    row.subject_name || '',
+                    row.subject_code || '',
+                    row.room_number || '',
+                    row.block_or_floor || '',
+                  ]
+                    .join(' ')
+                    .toLowerCase();
+                  if (!hay.includes(q)) return;
+                }
+                filteredExamIndices.push(idx);
+              });
+              const totalExamPages = Math.max(1, Math.ceil(filteredExamIndices.length / EXAM_PAGE_SIZE));
+              const safeExamPage = Math.min(examPage, totalExamPages - 1);
+              const startSlice = safeExamPage * EXAM_PAGE_SIZE;
+              const pagedExamIndices = filteredExamIndices.slice(startSlice, startSlice + EXAM_PAGE_SIZE);
+
+              return (
               <div className="space-y-3">
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={replacePrevExam}
+                      onChange={(e) => setReplacePrevExam(e.target.checked)}
+                    />
+                    Archive previous active exam seating records when publishing (prevents mixing old & new exams)
+                  </label>
+                  <span className="text-xs text-slate-500">
+                    Showing {filteredExamIndices.length === 0 ? 0 : startSlice + 1}–{Math.min(startSlice + EXAM_PAGE_SIZE, filteredExamIndices.length)} of {filteredExamIndices.length} ({examDrafts.length} total)
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2">
                   <input
-                    type="checkbox"
-                    checked={replacePrevExam}
-                    onChange={(e) => setReplacePrevExam(e.target.checked)}
+                    type="text"
+                    value={examSearch}
+                    onChange={(e) => {
+                      setExamSearch(e.target.value);
+                      setExamPage(0);
+                    }}
+                    placeholder="Filter by SRN, subject, code, room..."
+                    className="min-w-[200px] flex-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs"
                   />
-                  Archive previous active exam seating records when publishing (prevents mixing old & new exams)
-                </label>
+                  <select
+                    value={examRoomFilter}
+                    onChange={(e) => {
+                      setExamRoomFilter(e.target.value);
+                      setExamPage(0);
+                    }}
+                    className="rounded border border-slate-200 bg-white px-2 py-1 text-xs"
+                  >
+                    <option value="all">All Rooms ({examDrafts.length})</option>
+                    {sortedRooms.map((rm) => (
+                      <option key={rm} value={rm}>
+                        Room {rm} ({roomCounts.get(rm)})
+                      </option>
+                    ))}
+                  </select>
+                  <label className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={flaggedOnly}
+                      onChange={(e) => {
+                        setFlaggedOnly(e.target.checked);
+                        setExamPage(0);
+                      }}
+                    />
+                    Flagged only ({flaggedExamCount})
+                  </label>
+                </div>
 
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-50 text-slate-600">
                       <tr>
                         <th className="p-2">SRN</th>
-                        <th className="p-2">Exam Date</th>
-                        <th className="p-2">Start</th>
-                        <th className="p-2">Subject</th>
-                        <th className="p-2">Room</th>
+                        <th className="p-2">Exam</th>
+                        <th className="p-2">Subject &amp; Code</th>
+                        <th className="p-2">Date</th>
+                        <th className="p-2">Start – End</th>
+                        <th className="p-2">Room / Section</th>
                         <th className="p-2">Seat</th>
-                        <th className="p-2">Note</th>
+                        <th className="p-2">Note / Flag</th>
                         <th className="p-2"></th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {examDrafts.map((row, idx) => (
+                      {pagedExamIndices.map((idx) => {
+                        const row = examDrafts[idx];
+                        return (
                         <tr key={row.id || idx} className={row.needs_review ? 'bg-amber-50/70' : ''}>
                           <td className="p-1.5">
                             <input
@@ -1394,6 +1483,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 )
                               }
                               className="w-32 rounded border border-slate-200 px-2 py-1 font-mono"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              value={row.exam_name || ''}
+                              placeholder="III - IA-II"
+                              onChange={(e) =>
+                                setExamDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, exam_name: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 px-2 py-1"
+                            />
+                          </td>
+                          <td className="p-1.5 space-y-1">
+                            <input
+                              value={row.subject_name || ''}
+                              placeholder="Subject Name"
+                              onChange={(e) =>
+                                setExamDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, subject_name: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-40 rounded border border-slate-200 px-2 py-1 block"
+                            />
+                            <input
+                              value={row.subject_code || ''}
+                              placeholder="Code (e.g. 25BECSE305)"
+                              onChange={(e) =>
+                                setExamDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, subject_code: e.target.value.toUpperCase() || null } : r))
+                                )
+                              }
+                              className="w-40 rounded border border-slate-200 px-2 py-0.5 text-[11px] font-mono text-slate-600 block"
                             />
                           </td>
                           <td className="p-1.5">
@@ -1409,51 +1532,83 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             />
                           </td>
                           <td className="p-1.5">
-                            <input
-                              value={row.start_time || ''}
-                              placeholder="HH:MM"
-                              onChange={(e) =>
-                                setExamDrafts((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, start_time: e.target.value || null } : r))
-                                )
-                              }
-                              className="w-16 rounded border border-slate-200 px-1.5 py-1"
-                            />
+                            <div className="flex items-center gap-1">
+                              <input
+                                value={row.start_time || ''}
+                                placeholder="HH:MM"
+                                onChange={(e) =>
+                                  setExamDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, start_time: e.target.value || null } : r))
+                                  )
+                                }
+                                className="w-14 rounded border border-slate-200 px-1.5 py-1"
+                              />
+                              <span className="text-slate-400">–</span>
+                              <input
+                                value={row.end_time || ''}
+                                placeholder="HH:MM"
+                                onChange={(e) =>
+                                  setExamDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, end_time: e.target.value || null } : r))
+                                  )
+                                }
+                                className="w-14 rounded border border-slate-200 px-1.5 py-1"
+                              />
+                            </div>
                           </td>
-                          <td className="p-1.5">
-                            <input
-                              value={row.subject_name || ''}
-                              onChange={(e) =>
-                                setExamDrafts((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, subject_name: e.target.value } : r))
-                                )
-                              }
-                              className="w-40 rounded border border-slate-200 px-2 py-1"
-                            />
-                          </td>
-                          <td className="p-1.5">
+                          <td className="p-1.5 space-y-1">
                             <input
                               value={row.room_number || ''}
+                              placeholder="Room"
                               onChange={(e) =>
                                 setExamDrafts((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, room_number: e.target.value } : r))
+                                  prev.map((r, i) => (i === idx ? { ...r, room_number: e.target.value || null } : r))
                                 )
                               }
-                              className="w-24 rounded border border-slate-200 px-2 py-1"
+                              className="w-24 rounded border border-slate-200 px-2 py-1 font-medium block"
+                            />
+                            <input
+                              value={row.block_or_floor || ''}
+                              placeholder="Section / Block"
+                              onChange={(e) =>
+                                setExamDrafts((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, block_or_floor: e.target.value || null } : r))
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 block"
                             />
                           </td>
                           <td className="p-1.5">
                             <input
                               value={row.seat_number || ''}
+                              placeholder="—"
                               onChange={(e) =>
                                 setExamDrafts((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, seat_number: e.target.value } : r))
+                                  prev.map((r, i) => (i === idx ? { ...r, seat_number: e.target.value || null } : r))
                                 )
                               }
-                              className="w-20 rounded border border-slate-200 px-2 py-1"
+                              className="w-16 rounded border border-slate-200 px-2 py-1"
                             />
                           </td>
-                          <td className="p-1.5 text-amber-800">{row.review_note || (row.needs_review ? 'Verify' : 'OK')}</td>
+                          <td className="p-1.5 max-w-[180px]">
+                            <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(row.needs_review)}
+                                onChange={(e) =>
+                                  setExamDrafts((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, needs_review: e.target.checked } : r))
+                                  )
+                                }
+                              />
+                              <span className={row.needs_review ? 'text-amber-800 font-medium' : 'text-emerald-700'}>
+                                {row.needs_review ? 'Review' : 'OK'}
+                              </span>
+                            </label>
+                            {row.review_note && (
+                              <p className="mt-0.5 text-[11px] text-amber-800 leading-tight">{row.review_note}</p>
+                            )}
+                          </td>
                           <td className="p-1.5">
                             <button
                               type="button"
@@ -1465,32 +1620,75 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </button>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
+                      {pagedExamIndices.length === 0 && (
+                        <tr>
+                          <td colSpan={9} className="p-4 text-center text-xs text-slate-500">
+                            No exam seating entries match the current filter.
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExamDrafts((prev) => [
-                        ...prev,
-                        {
-                          srn: '',
-                          exam_date: null,
-                          start_time: '09:30',
-                          subject_name: '',
-                          room_number: '',
-                          seat_number: '',
-                          needs_review: false,
-                        },
-                      ])
-                    }
-                    className="mt-2 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                  >
-                    + Add Seat Row
-                  </button>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExamSearch('');
+                        setExamRoomFilter('all');
+                        setFlaggedOnly(false);
+                        const nextLen = examDrafts.length + 1;
+                        setExamDrafts((prev) => [
+                          ...prev,
+                          {
+                            srn: '',
+                            exam_name: null,
+                            exam_date: null,
+                            start_time: '09:30',
+                            end_time: null,
+                            subject_name: '',
+                            subject_code: null,
+                            room_number: '',
+                            seat_number: null,
+                            block_or_floor: null,
+                            needs_review: false,
+                          },
+                        ]);
+                        setExamPage(Math.max(0, Math.ceil(nextLen / EXAM_PAGE_SIZE) - 1));
+                      }}
+                      className="rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      + Add Seat Row
+                    </button>
+                    {totalExamPages > 1 && (
+                      <div className="flex items-center gap-2 text-xs">
+                        <button
+                          type="button"
+                          disabled={safeExamPage === 0}
+                          onClick={() => setExamPage((p) => Math.max(0, p - 1))}
+                          className="rounded border border-slate-200 px-2.5 py-1 disabled:opacity-40 hover:bg-slate-50 cursor-pointer"
+                        >
+                          Previous
+                        </button>
+                        <span className="text-slate-600">
+                          Page {safeExamPage + 1} of {totalExamPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeExamPage + 1 >= totalExamPages}
+                          onClick={() => setExamPage((p) => Math.min(totalExamPages - 1, p + 1))}
+                          className="rounded border border-slate-200 px-2.5 py-1 disabled:opacity-40 hover:bg-slate-50 cursor-pointer"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-            ) : reviewCategory === 'academic_calendar' ? (
+              );
+            })() : reviewCategory === 'academic_calendar' ? (
               <div className="space-y-3">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">

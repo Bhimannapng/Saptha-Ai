@@ -213,3 +213,174 @@ def test_local_ingest_endpoint_review_publish_and_calendar_fast_path(monkeypatch
     reject_fb = client.post(f"/api/admin/documents/{doc['id']}/gemini-fallback?confirm=false", headers=admin_h)
     assert reject_fb.status_code == 400
     assert ai.calls == 0
+
+
+def test_cloud_universal_seating_layout_map_unnest_and_room_only_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_saptha_ai import FakeAIEngine, InMemoryRepo
+    from app.config import Settings
+    from app.db import _EXAM_SEATING_UNNEST_COLS, _bulk_insert_unnest
+    from app.main import create_app
+    from app.services.ai_engine import AIResult
+    from app.services.chat_service import clear_qa_cache
+    from app.services.deterministic_records import extract_exam_seating_deterministically
+    from fastapi.testclient import TestClient
+
+    # 1. Verify plain-text room-block + banner extraction handles cloud PDFs cleanly
+    plain_pdf_text = (
+        "School of Engineering\n"
+        "III - IA-II\n"
+        "Date: 11-12-2026\n"
+        "Time: 2:00 PM - 3:30 PM\n"
+        "25BECSE305\n"
+        "Database Management System\n"
+        "A309 2 3CSE04\n"
+        "25SUUBECS0210, 25SUUBECS0211\n"
+    )
+    det_rows = extract_exam_seating_deterministically(
+        file_type="pdf",
+        data=b"",
+        text=plain_pdf_text,
+        srn_regex=r"^\d{2}[A-Z]{3,6}\d{3,4}[A-Z0-9]*$",
+    )
+    assert len(det_rows) == 2
+    r_0210 = next(r for r in det_rows if r["srn"] == "25SUUBECS0210")
+    assert r_0210["room_number"] == "A309"
+    assert r_0210["seat_number"] is None
+    assert r_0210["exam_date"] == "2026-12-11"
+    assert r_0210["start_time"] == "14:00"
+    assert r_0210["end_time"] == "15:30"
+    assert r_0210["subject_code"] == "25BECSE305"
+
+    # 2. Verify PostgreSQL UNNEST helper transposes tuples into typed array parameters cleanly
+    captured_sql: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeCur:
+        def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+            captured_sql.append((sql, params))
+
+    sample_row = tuple(
+        ["id-1", "ver-1", "III - IA-II", "2026-12-11", "14:00", "15:30", "25SUUBECS0210", None, "DBMS", "25BECSE305", "A309", None, "Section 3CSE04", "Page 1", 17, None, "high", False, None]
+    )
+    _bulk_insert_unnest(_FakeCur(), "exam_seating_entries", _EXAM_SEATING_UNNEST_COLS, [sample_row], trailing_const={"is_active": "FALSE"})
+    assert len(captured_sql) == 1
+    assert "UNNEST(" in captured_sql[0][0]
+    assert "SELECT *, FALSE FROM UNNEST" in captured_sql[0][0]
+    assert len(captured_sql[0][1]) == len(_EXAM_SEATING_UNNEST_COLS)
+    assert captured_sql[0][1][6] == ["25SUUBECS0210"]
+
+    # 3. Verify compact ~300-token TableLayoutMap Gemini fallback + room-only student answer formatting
+    clear_qa_cache()
+    settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
+    repo = InMemoryRepo(srn_regex=settings.srn_regex)
+    ai = FakeAIEngine()
+    ai.layout_calls = 0
+
+    def fake_infer_layout(banner_text: str, sample_rows: list[list[Any]]) -> AIResult:
+        ai.calls += 1
+        ai.layout_calls += 1
+        return AIResult(
+            data={
+                "header_row_index": 0,
+                "srn_col": 1,
+                "room_col": 0,
+                "seat_col": None,
+                "name_col": None,
+                "count_col": None,
+                "section_col": None,
+                "date_col": None,
+                "time_col": None,
+                "subject_col": None,
+                "subject_code_col": None,
+                "block_col": None,
+                "exam_name": "IA-II",
+                "exam_date": "2026-12-11",
+                "start_time": "14:00",
+                "end_time": "15:30",
+                "subject_name": "Database Management System",
+                "subject_code": "25BECSE305",
+            },
+            model_used="gemini-2.5-flash-lite",
+            input_tokens=210,
+            output_tokens=65,
+            estimated_cost_usd=0.00004,
+            latency_ms=40,
+        )
+
+    ai.infer_exam_seating_layout = fake_infer_layout  # type: ignore[attr-defined]
+    app = create_app(custom_repo=repo, custom_ai_engine=ai)
+
+    tokens = {
+        "student": {"uid": "fb_stu", "email": "s@gmail.com", "email_verified": True},
+        "admin": {"uid": "fb_adm", "email": "bhimanna2006@gmail.com", "email_verified": True},
+    }
+    monkeypatch.setattr("app.security.auth.verify_firebase_id_token", lambda tok, _s: tokens[tok])
+    client = TestClient(app)
+    admin_h = {"Authorization": "Bearer admin"}
+    stu_h = {"Authorization": "Bearer student"}
+
+    client.put(
+        "/api/student/profile",
+        headers=stu_h,
+        json={"full_name": "Aarav", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+    )
+
+    # Also explicitly test invoking compact TableLayoutMap ~300-token gemini-fallback!
+    custom_csv = b"Loc,Id\nA309,CAND00210\n"
+    up2 = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "exam_seating", "title": "Custom ID Sheet", "allow_gemini_fallback": "false"},
+        files={"file": ("custom.csv", custom_csv, "text/csv")},
+    )
+    assert up2.status_code == 200
+    assert up2.json()["document"]["status"] == "awaiting_cloud_ai"
+    assert ai.calls == 0
+
+    fb = client.post(
+        f"/api/admin/documents/{up2.json()['document']['id']}/gemini-fallback?confirm=true",
+        headers=admin_h,
+    )
+    assert fb.status_code == 200
+    fb_body = fb.json()
+    assert ai.layout_calls == 1
+    assert fb_body["extraction"]["extraction_mode"] == "gemini_layout_map"
+    assert fb_body["document"]["entries"][0]["srn"] == "CAND00210"
+    assert fb_body["document"]["entries"][0]["room_number"] == "A309"
+
+    # Publish clean local ingest with room A309 & seat_number=None and verify student response omits "Seat TBA"
+    ing = client.post(
+        "/api/admin/documents/ingest-local",
+        headers=admin_h,
+        data={
+            "title": "IA 2 Room Sheet",
+            "extraction_json": json.dumps({
+                "detected_category": "exam_seating",
+                "classification_confidence": "high",
+                "processing_source": "local_mac",
+                "processing_duration_ms": 15,
+                "page_or_sheet_count": 1,
+                "extracted_chars": 120,
+                "ocr_chars": 0,
+                "warnings": [],
+                "extracted_tables": [],
+                "chunks": [],
+                "timetable_entries": [],
+                "exam_seating_entries": det_rows,
+                "academic_calendar_entries": [],
+                "universal_records": [],
+                "summary_text": "2 rows",
+            }),
+        },
+        files={"file": ("seating.pdf", b"%PDF-1.4\n%%EOF", "application/pdf")},
+    )
+    assert ing.status_code == 200
+    doc_seat_id = ing.json()["document"]["id"]
+    pub = client.post(f"/api/admin/documents/{doc_seat_id}/publish", headers=admin_h)
+    assert pub.status_code == 200
+
+    ask = client.post("/api/student/ask", headers=stu_h, json={"question": "Where is my exam seat?"})
+    assert ask.status_code == 200
+    answer = ask.json()["answer"]
+    assert "A309" in answer
+    assert "Room allotment" in answer
+    assert "Seat TBA" not in answer

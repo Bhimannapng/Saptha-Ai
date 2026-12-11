@@ -2,6 +2,18 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.5.0] - 2026-12-11
+### Added
+- **Universal Self-Adapting Exam Seating Extractor (`local_processor/app/structured_mappers.py`, `backend/app/services/deterministic_records.py`):** Added `_extract_exam_banner_metadata`, dynamic header scanner (`rows 0..15`), cross-page column/banner inheritance for headerless continuation tables, content-inferred column mapping, SRN range expansion, `Count` audit warnings, near-miss typo detection (`255UUBECS1624`), subject-code exclusion, and multi-line room-block plain-text fallback.
+- **Compact ~300-Token `TableLayoutMap` Fallback (`backend/app/models.py`, `backend/app/services/ai_engine.py`, `backend/app/routers/admin.py`, `local_processor/app/ollama_helper.py`):** Added `TableLayoutMap`, `GeminiAIEngine.infer_exam_seating_layout`, `try_ollama_infer_exam_layout`, and stored-table reuse in `/documents/{doc_id}/reprocess` and `/gemini-fallback`.
+- **Single-Roundtrip PostgreSQL `UNNEST` Bulk Inserts (`backend/app/db.py`):** Added `_bulk_insert_unnest` and replaced all 12 `executemany` bulk insert blocks across chunks, timetable, exam seating, academic calendar, and university records.
+- **Admin Dashboard Pagination & Filters (`frontend/src/components/AdminDashboard.tsx`):** Added 40-row pagination, SRN/subject search, room filter dropdown, flagged-only filter, and Exam Name, Subject/Code, End Time, Section/Block, and Review flag controls in the Exam Seating editor.
+- **Automated Tests:** Added multi-page headerless PDF + banner + typo + range + count audit test (`local_processor/tests/test_local_processor.py`) and plain-text room-block + `UNNEST` + `TableLayoutMap` fallback + room-only answer test (`backend/tests/test_local_ingest_and_storage.py`).
+
+### Fixed
+- Re-extracted and republished `3rd Sem CSE 11-12-2026.pdf` (`755cf6e4-b509-4425-bbbd-7ac88a91b351`) into Neon PostgreSQL with all 1,722 records (`1,722/1,722` room, date, start/end time, subject, and code populated; `25SUUBECS0210` mapped to Room `A309`, `2026-12-11`, `14:00–15:30`; source typo `255UUBECS1624` flagged `confidence='low'`).
+- Updated `backend/app/services/chat_service.py` to render `*(Room allotment)*` instead of `Seat: Seat TBA` when seat numbers are absent.
+
 ## [0.4.0] - 2026-12-11
 ### Added
 - **Local-First Hybrid Document Intelligence Service (`local_processor/`):** Dedicated MacBook Air M1 FastAPI daemon bound strictly to `127.0.0.1:8765` (`start_local_processor.sh`, `stop_local_processor.sh`) supporting PDF (`pymupdf` + `pdfplumber`), Word (`.docx` + macOS `/usr/bin/textutil` `.doc`), Excel/CSV (`openpyxl` + `xlrd` + hidden worksheet inspection + `pandas`), PowerPoint (`.pptx`), Text/RTF, and OCR via macOS **Apple Vision** (primary) + Homebrew **Tesseract 5.5.5** (secondary). Rejects legacy `.ppt` safely and keeps optional Ollama (`qwen2.5:1.5b`) disabled by default (`LOCAL_OLLAMA_ENABLED=false`).

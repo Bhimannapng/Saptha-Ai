@@ -391,3 +391,44 @@ class GeminiAIEngine:
             estimated_cost_usd=estimate_cost_usd(model_used, in_tok, out_tok),
             latency_ms=latency_ms,
         )
+
+    def infer_exam_seating_layout(
+        self,
+        banner_text: str,
+        sample_rows: list[list[Any]],
+    ) -> AIResult:
+        """Send ONLY banner + <=12 sample rows (~300 tokens) to Gemini to infer column mapping JSON; zero row hallucination."""
+        import json as _json
+        from app.models import TableLayoutMap
+
+        prompt = (
+            "You are inspecting a Sapthagiri NPS University exam seating table.\n"
+            "Identify ONLY the 0-based column index mapping and any header/banner metadata present.\n"
+            "Do NOT transcribe SRN lists or invent values; return null for any missing column or field.\n"
+            "Format dates as YYYY-MM-DD and times as 24-hour HH:MM.\n\n"
+            f"BANNER / PAGE TOP TEXT:\n{banner_text[:1500]}\n\n"
+            f"SAMPLE ROWS (0-indexed):\n{_json.dumps(sample_rows[:12], default=str)[:2500]}"
+        )
+        config = types.GenerateContentConfig(
+            temperature=0.0,
+            max_output_tokens=500,
+            response_mime_type="application/json",
+            response_schema=TableLayoutMap,
+        )
+        response, model_used, latency_ms = self._call_with_fallback(
+            self._settings.gemini_extraction_model,
+            self._settings.gemini_chat_model,
+            prompt,
+            config,
+        )
+        in_tok, out_tok = self._extract_tokens(response)
+        raw_json = (response.text or "{}").strip()
+        layout = TableLayoutMap.model_validate_json(raw_json).model_dump()
+        return AIResult(
+            data=layout,
+            model_used=model_used,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            estimated_cost_usd=estimate_cost_usd(model_used, in_tok, out_tok),
+            latency_ms=latency_ms,
+        )
