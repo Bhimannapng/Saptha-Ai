@@ -14,6 +14,7 @@ All notable changes to **Saptha AI** are documented in this file.
   - Removed the `[:8]` personal-record column cap (rendering up to `30` fields clearly with query-matched columns sorted first in bold), added deterministic Section D lookup for Key–Value and bullet/deadline facts at `0` AI tokens, and cleaned `_try_private_student_records_fast_path` / `_PERSONAL_TOPIC_STOPWORDS` so public `"coordinator contact number"` queries never collide with personal Proctor phone numbers.
   - Trimmed irrelevant `timetable_summary` and `exam_seating_summary` JSON payloads from non-schedule/non-exam Gemini prompts in `GeminiAIEngine.answer_student_question`.
 - **Tests:** Added `test_v070_key_value_prose_facts_stacked_headers_and_linked_questions` (`local_processor`: 6/6 passed) and `test_v070_wide_personal_sheet_all_columns_2stage_linked_search_and_scoped_prompt` (`backend`: 21/21 passed), plus verified live against Neon PostgreSQL and Neon S3.
+- **Main Checkpoint Report (`CHECKPOINT_TIMETABLE_IMAGE_TEST.md`):** Archived complete live E2E test output, OCR/Gemini usage metrics, all `29` verified `CSE04` timetable rows from uploaded timetable photo, and `0`-token student query verifications (`today`, `tomorrow`/Saturday, `monday first class`).
 
 ## [0.6.3] - 2026-12-11
 ### Fixed & Improved
