@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any
 
-from app.config import Settings, canonicalize_section
+from app.config import Settings, canonicalize_branch, canonicalize_section
 from app.models import AskResponse, SourceReference
 from app.services.ai_engine import GeminiAIEngine, normalize_hhmm
 from app.services.domain_guard import OFF_TOPIC_POLITE_REPLY, evaluate_question_domain
@@ -54,7 +54,7 @@ def clear_qa_cache() -> None:
 
 
 _TYPO_SHORTHAND_MAP: tuple[tuple[str, str], ...] = (
-    (r"\b(tomor|tomo|tmrw|tmr|tmw|tomrw|tommorow|tomorow|2moro|2mrw)\b", "tomorrow"),
+    (r"\b(tommor|tomor|tomo|tmrw|tmr|tmw|tomrw|tommorow|tomorow|2moro|2mrw)\b", "tomorrow"),
     (r"\b(tdy|tday|2day|tody)\b", "today"),
     (r"\b(yest|yday|yestrday)\b", "yesterday"),
     (r"\b(seatng|seatin|seting|siting)\b", "seating"),
@@ -68,6 +68,7 @@ _TYPO_SHORTHAND_MAP: tuple[tuple[str, str], ...] = (
     (r"\bexm\b", "exam"),
     (r"\bnxt\b", "next"),
     (r"\b(cls|clss)\b", "class"),
+    (r"\b(claess|clases|classs)\b", "classes"),
     (r"\brm\b", "room"),
     (r"\bcalender\b", "calendar"),
     (r"\bschdule\b", "schedule"),
@@ -505,122 +506,128 @@ def _try_private_student_records_fast_path(
     return "\n".join(lines), "university_records", refs
 
 
+_RULE_QUERY_STOPWORDS: frozenset[str] = frozenset({
+    "what", "when", "where", "which", "whom", "whose", "who", "how", "much", "many",
+    "is", "are", "was", "were", "be", "been", "being", "do", "does", "did", "can",
+    "could", "would", "should", "will", "the", "a", "an", "my", "our", "your", "me",
+    "in", "on", "at", "for", "of", "to", "by", "with", "from", "about", "and", "or",
+    "this", "that", "these", "those", "tell", "show", "give", "find", "check", "get",
+    "please", "hey", "hi", "hello", "university", "college", "snpsu", "saptha",
+    "detail", "details", "info", "information", "record", "records", "leave", "leaves",
+    "say", "says", "held", "having", "have", "has", "does",
+})
+
+_RULE_INTENT_NOISE: frozenset[str] = frozenset({
+    "teaches", "teach", "teaching", "taking", "lecture", "class", "classes", "subject",
+    "subjects", "course", "courses", "time", "timing", "timings", "schedule", "date",
+    "dates", "location", "code", "contact", "phone", "number", "email", "mail", "room",
+    "classroom", "office", "cabin",
+})
+
+_INTERNAL_CARD_KEYS: frozenset[str] = frozenset({
+    "extraction_method", "entities", "raw_fields", "attribute", "value", "fact", "heading",
+})
+
+
+def _stem_rule_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith("es") and not tok.endswith(("sses", "ches", "shes")):
+        return tok[:-1] if tok.endswith("ees") else tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us")):
+        return tok[:-1]
+    return tok
+
+
+def _detect_rule_intent(q_low: str) -> str:
+    if re.search(r"\b(contact|phone|mobile|email|mail|call|reach)\b", q_low):
+        return "contact"
+    if re.search(r"\b(where|classroom|room|hall|lab|cabin|office|location|block|floor|boarding)\b", q_low):
+        return "where"
+    if re.search(r"\b(how much|amount|fee|fees|cost|fine|deposit|price|charges|rs|inr)\b", q_low):
+        return "how_much"
+    if re.search(r"\b(subject code|course code|code)\b", q_low):
+        return "code"
+    if re.search(r"\b(who|teaches|teach|faculty|teacher|professor|lecturer|advisor|proctor)\b", q_low):
+        return "who"
+    if re.search(r"\b(when|time|timing|schedule|leave|leaves|pickup|start|end|deadline|last date|refund)\b", q_low):
+        return "when"
+    if re.search(r"\b(rule|rules|instruction|instructions|guideline|guidelines)\b", q_low):
+        return "rules"
+    return "lookup"
+
+
+def _fields_from_universal_record(r: dict[str, Any]) -> list[dict[str, str]]:
+    det = r.get("details") if isinstance(r.get("details"), dict) else {}
+    fields: list[dict[str, str]] = []
+    if det.get("attribute") is not None and det.get("value") is not None and str(det.get("value")).strip():
+        return [{"label": str(det["attribute"]).strip(), "value": str(det["value"]).strip()}]
+    if det.get("fact") and not any(k not in _INTERNAL_CARD_KEYS for k in det.keys()):
+        return [{"label": "Fact", "value": str(det["fact"]).strip()}]
+    for k, v in det.items():
+        if str(k) in _INTERNAL_CARD_KEYS or v is None or isinstance(v, (dict, list)):
+            continue
+        sv = " ".join(str(v).split()).strip()
+        if not sv:
+            continue
+        label = str(k).replace("_", " ").title() if "_" in str(k) else str(k).strip()
+        fields.append({"label": label, "value": sv})
+    return fields
+
+
+def _section_matches_profile(raw_sec: Any, raw_branch: Any, stu_branch: str, stu_sec: str, stu_srn: str, hay_upper: str) -> tuple[bool, int]:
+    """Ensure section/branch scoped cards never leak another section or branch."""
+    if stu_srn and stu_srn in hay_upper:
+        return True, 3
+    if raw_sec:
+        assigned_norm = re.sub(r"[^A-Z0-9]", "", canonicalize_section(str(raw_sec), branch=str(raw_branch or stu_branch)).upper())
+        stu_sec_norm = re.sub(r"[^A-Z0-9]", "", canonicalize_section(stu_sec, branch=stu_branch).upper())
+        if assigned_norm and stu_sec_norm:
+            if stu_sec_norm == assigned_norm or stu_sec_norm in assigned_norm:
+                return True, 2
+            return False, -1
+    if raw_branch and stu_branch:
+        if canonicalize_branch(str(raw_branch)).lower() != canonicalize_branch(stu_branch).lower():
+            return False, -1
+        return True, 1
+    return True, 0
+
+
 def _try_universal_structured_fast_path(
     q_norm: str,
     profile: dict[str, Any],
     universal_ctx: dict[str, Any],
     tz_name: str,
 ) -> tuple[str, str, list[SourceReference]] | None:
-    """Zero-token deterministic formatting for Proctor Directory, Faculty Info & Academic Calendar."""
+    """Generic Academic Calendar date calculator + Unified Universal Auto Rule Card Engine (0 AI tokens)."""
     q_low = q_norm.lower()
     records = universal_ctx.get("records", [])
 
-    def _ref_from_rec(r: dict[str, Any], default_title: str, default_cat: str) -> SourceReference:
+    def _ref_from_values(
+        doc_id: str,
+        doc_title: str,
+        doc_cat: str,
+        ver_num: int = 1,
+        source_sheet: str | None = None,
+        source_page: int | None = None,
+        source_row: int | None = None,
+    ) -> SourceReference:
         loc_parts = []
-        if r.get("source_sheet"):
-            loc_parts.append(f"Sheet {r['source_sheet']}")
-        if r.get("source_page"):
-            loc_parts.append(f"Page {r['source_page']}")
-        if r.get("source_row"):
-            loc_parts.append(f"Row {r['source_row']}")
+        if source_sheet:
+            loc_parts.append(f"Sheet {source_sheet}")
+        if source_page:
+            loc_parts.append(f"Page {source_page}")
+        if source_row:
+            loc_parts.append(f"Row {source_row}")
         return SourceReference(
-            document_id=str(r.get("document_id") or ""),
-            title=r.get("document_title") or default_title,
-            doc_category=str(r.get("record_type") or default_cat),
-            version_number=int(r.get("version_number") or 1),
+            document_id=doc_id,
+            title=doc_title,
+            doc_category=doc_cat,
+            version_number=ver_num,
             source_location=", ".join(loc_parts) if loc_parts else None,
         )
 
-    # A. Proctor Directory lookup scoped by SRN / Section / Branch
-    if any(k in q_low for k in ("proctor", "mentor", "mentee", "pwm")):
-        proctor_recs = [r for r in records if r.get("record_type") == "proctor_directory"]
-        if proctor_recs:
-            student_srn = str(profile.get("srn") or "").upper()
-            student_sec_canon = re.sub(r"[^A-Z0-9]", "", canonicalize_section(profile.get("section", "")).upper())
-            student_branch_low = str(profile.get("branch") or "").lower()
-            scored: list[tuple[int, dict[str, Any]]] = []
-            for r in proctor_recs:
-                det = r.get("details") if isinstance(r.get("details"), dict) else {}
-                blob = f"{r.get('title') or ''} {det}".upper()
-                assigned_raw = det.get("assigned_sections") or det.get("assigned_section") or r.get("section") or ""
-                assigned_sec_canon = re.sub(r"[^A-Z0-9]", "", canonicalize_section(str(assigned_raw)).upper())
-                if student_srn and student_srn in blob:
-                    scored.append((3, r))
-                elif student_sec_canon and assigned_sec_canon and (
-                    student_sec_canon == assigned_sec_canon or student_sec_canon in assigned_sec_canon
-                ):
-                    scored.append((2, r))
-                elif not assigned_sec_canon or (student_branch_low and student_branch_low in str(r.get("department") or det.get("department") or "").lower()):
-                    scored.append((1, r))
-            if scored:
-                top_score = max(s for s, _ in scored)
-                best = [r for s, r in scored if s == top_score][:5]
-                lines = [f"**Published Proctor Details** ({profile['branch']} · {profile['section']}):"]
-                refs: list[SourceReference] = []
-                seen: set[str] = set()
-                for r in best:
-                    det = r.get("details") if isinstance(r.get("details"), dict) else {}
-                    name = det.get("proctor_name") or r.get("title") or "Proctor"
-                    row_parts = [f"**{name}**"]
-                    if det.get("department") or r.get("department"):
-                        row_parts.append(f"Dept: {det.get('department') or r.get('department')}")
-                    sec_disp = det.get("assigned_sections") or det.get("assigned_section") or r.get("section")
-                    if sec_disp:
-                        row_parts.append(f"Section: {sec_disp}")
-                    if det.get("assigned_srns"):
-                        row_parts.append(f"SRNs: {det['assigned_srns']}")
-                    if det.get("email"):
-                        row_parts.append(f"Email: {det['email']}")
-                    if det.get("contact") or det.get("phone"):
-                        row_parts.append(f"Contact: {det.get('contact') or det.get('phone')}")
-                    if det.get("office_location") or det.get("cabin"):
-                        row_parts.append(f"Office: {det.get('office_location') or det.get('cabin')}")
-                    lines.append("- " + " | ".join(row_parts))
-                    did = str(r.get("document_id") or "")
-                    if did and did not in seen:
-                        seen.add(did)
-                        refs.append(_ref_from_rec(r, "Proctor Directory", "proctor_directory"))
-                return "\n".join(lines), "university_records", refs
-
-    # B. Faculty Directory lookup by name or department
-    if any(k in q_low for k in ("faculty", "professor", "teacher", "hod", "cabin", "office", "contact", "email", "phone")):
-        fac_recs = [r for r in records if r.get("record_type") in ("faculty_info", "faculty_directory")]
-        if fac_recs:
-            q_tokens = {w for w in re.findall(r"[a-z]{3,}", q_low) if w not in {"who", "what", "where", "how", "can", "faculty", "professor", "teacher", "contact", "email", "phone", "office", "cabin", "details", "show", "tell"}}
-            matched_fac = [
-                r
-                for r in fac_recs
-                if not q_tokens
-                or any(tok in f"{r.get('title') or ''} {r.get('details') or ''}".lower() for tok in q_tokens)
-            ][:6]
-            if matched_fac:
-                lines = [f"**Published Faculty Directory** ({profile['branch']}):"]
-                refs_fac: list[SourceReference] = []
-                seen_f: set[str] = set()
-                for r in matched_fac:
-                    det = r.get("details") if isinstance(r.get("details"), dict) else {}
-                    name = det.get("faculty_name") or r.get("title") or "Faculty"
-                    row_parts = [f"**{name}**"]
-                    if det.get("designation"):
-                        row_parts.append(str(det["designation"]))
-                    if det.get("department") or r.get("department"):
-                        row_parts.append(f"Dept: {det.get('department') or r.get('department')}")
-                    if det.get("subjects"):
-                        row_parts.append(f"Subjects: {det['subjects']}")
-                    if det.get("email"):
-                        row_parts.append(f"Email: {det['email']}")
-                    if det.get("contact") or det.get("phone"):
-                        row_parts.append(f"Contact: {det.get('contact') or det.get('phone')}")
-                    if det.get("office_location") or det.get("cabin"):
-                        row_parts.append(f"Cabin: {det.get('office_location') or det.get('cabin')}")
-                    lines.append("- " + " | ".join(row_parts))
-                    did = str(r.get("document_id") or "")
-                    if did and did not in seen_f:
-                        seen_f.add(did)
-                        refs_fac.append(_ref_from_rec(r, "Faculty Directory", "faculty_info"))
-                return "\n".join(lines), "university_records", refs_fac
-
-    # C. Academic Calendar lookup (with IST date filtering when asked e.g. 'is tomorrow a holiday?')
+    # 1. Generic Academic Calendar Date Calculator (IST today / tomorrow / holiday queries)
     cal_recs = [r for r in records if r.get("record_type") == "academic_calendar"]
     if cal_recs and any(
         k in q_low
@@ -643,7 +650,17 @@ def _try_universal_structured_fast_path(
             did = str(r.get("document_id") or "")
             if did and did not in seen_doc:
                 seen_doc.add(did)
-                cal_refs.append(_ref_from_rec(r, "Academic Calendar", "academic_calendar"))
+                cal_refs.append(
+                    _ref_from_values(
+                        did,
+                        r.get("document_title") or "Academic Calendar",
+                        str(r.get("record_type") or "academic_calendar"),
+                        int(r.get("version_number") or 1),
+                        r.get("source_sheet"),
+                        r.get("source_page"),
+                        r.get("source_row"),
+                    )
+                )
 
         if date_req is not None:
             target_iso = date_req[0].isoformat()
@@ -672,66 +689,308 @@ def _try_universal_structured_fast_path(
             lines.append(f"- **{dt}** [{ev_type}] — {r.get('title')}")
         return "\n".join(lines), "university_records", cal_refs
 
-    # D. Deterministic Lookup for Key-Value Notice Boxes & Extracted Bullet/Deadline Rules (0 AI tokens)
-    is_open_ended = any(
-        p in q_low
-        for p in ("summarize", "summary", "explain", "compare", "difference", "why ", "how do i", "overview", "describe")
+    # 2. Unified Universal Auto Rule Card Engine (replaces all hardcoded per-topic formatters)
+    is_open_ended = bool(
+        re.search(
+            r"\b(summarize|summary|explain|compare|difference|overview|describe|elaborate|prepare|tips|why)\b",
+            q_low,
+        )
+        or "how do i" in q_low
     )
-    if not is_open_ended and not universal_ctx.get("conflicts"):
-        other_recs = [
-            r
-            for r in records
-            if r.get("record_type") not in ("proctor_directory", "faculty_directory", "faculty_info", "academic_calendar")
-            and str(r.get("doc_category") or r.get("record_type") or "") not in ("syllabus", "subject_notes", "question_bank")
-            and isinstance(r.get("details"), dict)
-            and (r["details"].get("attribute") or r["details"].get("fact"))
-        ]
-        if other_recs:
-            search_hits = universal_ctx.get("search_hits") or []
-            linked_ids = {str(h.get("target_record_id")) for h in search_hits if h.get("target_record_id")}
-            hit_docs = {str(h.get("document_id")) for h in search_hits if h.get("document_id")}
-            q_tokens = [
-                t
-                for t in re.findall(r"[a-z0-9]{3,}", q_low)
-                if t not in _GENERIC_QUERY_STOPWORDS
-            ]
-            scored_other: list[tuple[float, dict[str, Any]]] = []
-            for r in other_recs:
-                rid = str(r.get("id") or "")
-                did = str(r.get("document_id") or "")
-                det = r.get("details") if isinstance(r.get("details"), dict) else {}
-                hay = f"{r.get('title') or ''} {r.get('summary_text') or ''} {r.get('document_title') or ''} {det}".lower()
-                tok_hits = sum(1.0 for t in q_tokens if t in hay)
-                score = (3.0 if (rid and rid in linked_ids) else 0.0) + (0.8 if (did and did in hit_docs and tok_hits > 0) else 0.0) + tok_hits
-                if score >= 1.0 or (rid and rid in linked_ids):
-                    scored_other.append((score, r))
-            if scored_other:
-                scored_other.sort(key=lambda x: x[0], reverse=True)
-                top_score = scored_other[0][0]
-                best_recs = [r for sc, r in scored_other if sc >= max(1.0, top_score - 1.5)][:5]
-                lines = [f"Here is the verified information from published university records ({profile['branch']} · Sem {profile['semester']}):"]
-                refs_other: list[SourceReference] = []
-                seen_other: set[str] = set()
-                for r in best_recs:
-                    det = r.get("details") if isinstance(r.get("details"), dict) else {}
-                    summary_v = str(r.get("summary_text") or "").strip()
-                    title_v = str(r.get("title") or "Record").strip()
-                    date_note = f" *(Date: {r['event_date']})*" if r.get("event_date") else ""
-                    if det.get("attribute") and det.get("value"):
-                        lines.append(f"- **{det['attribute']}:** {det['value']}{date_note}")
-                    elif det.get("fact"):
-                        lines.append(f"- {det['fact']}{date_note}")
-                    elif summary_v and summary_v.lower() != title_v.lower():
-                        lines.append(f"- **{title_v}**{date_note} — {summary_v}")
-                    else:
-                        lines.append(f"- **{title_v}**{date_note}")
-                    did = str(r.get("document_id") or "")
-                    if did and did not in seen_other:
-                        seen_other.add(did)
-                        refs_other.append(_ref_from_rec(r, r.get("document_title") or "University Document", str(r.get("doc_category") or "general")))
-                return "\n".join(lines), "university_records", refs_other
+    if is_open_ended or universal_ctx.get("conflicts"):
+        return None
 
-    return None
+    raw_q_toks = [t for t in re.findall(r"[a-z0-9]{2,}", q_low) if t not in _RULE_QUERY_STOPWORDS]
+    focus_toks = [t for t in raw_q_toks if t not in _RULE_INTENT_NOISE] or raw_q_toks
+    if not focus_toks:
+        return None
+    focus_stems = {_stem_rule_token(t) for t in focus_toks}
+    q_intent = _detect_rule_intent(q_low)
+
+    stu_branch = str(profile.get("branch") or "")
+    stu_sec = str(profile.get("section") or "")
+    stu_srn = str(profile.get("srn") or "").upper()
+    records_by_id = {str(r.get("id")): r for r in records if r.get("id")}
+
+    # Collect normalized candidates from indexed Rule Cards + live structured records
+    candidates: list[dict[str, Any]] = []
+    seen_card_keys: set[str] = set()
+
+    for h in universal_ctx.get("search_hits") or []:
+        spec = h.get("rule_spec") if isinstance(h.get("rule_spec"), dict) else {}
+        eng = str(spec.get("engine") or "")
+        hint_t = str(h.get("answer_hint_type") or "")
+        if eng in ("timetable_clock", "exam_seating", "private_srn_locker") or hint_t in ("student_record", "exam_seating"):
+            continue
+        doc_cat = str(h.get("doc_category") or spec.get("record_type") or "")
+        if doc_cat in ("syllabus", "subject_notes", "question_bank") and not spec.get("fields"):
+            continue
+        rid = str(h.get("target_record_id") or "")
+        live_rec = records_by_id.get(rid) if rid else None
+        if not spec and not live_rec:
+            continue
+
+        # Always overlay freshest live record values when target_record_id exists
+        if live_rec is not None:
+            det = live_rec.get("details") if isinstance(live_rec.get("details"), dict) else {}
+            fields = _fields_from_universal_record(live_rec)
+            card_title = str(live_rec.get("title") or spec.get("record_title") or h.get("document_title") or "University Record").strip()
+            rec_type = str(live_rec.get("record_type") or doc_cat or "general")
+            summary = str(live_rec.get("summary_text") or spec.get("summary") or "").strip()
+            raw_sec = det.get("assigned_sections") or det.get("assigned_section") or live_rec.get("section") or h.get("section")
+            raw_br = det.get("department") or live_rec.get("branch") or h.get("branch")
+            ev_date = live_rec.get("event_date") or spec.get("event_date")
+            doc_id = str(live_rec.get("document_id") or h.get("document_id") or "")
+            doc_title = str(live_rec.get("document_title") or h.get("document_title") or "University Document")
+            ver_num = int(live_rec.get("version_number") or h.get("version_number") or 1)
+            src_sheet = live_rec.get("source_sheet")
+            src_page = live_rec.get("source_page")
+            src_row = live_rec.get("source_row")
+        else:
+            fields = list(spec.get("fields") or [])
+            if not fields and not spec.get("schedule_slots") and not spec.get("faculty") and not spec.get("classrooms"):
+                continue
+            card_title = str(spec.get("record_title") or spec.get("subject_name") or h.get("document_title") or "University Record").strip()
+            rec_type = str(spec.get("record_type") or doc_cat or "general")
+            summary = str(spec.get("summary") or "").strip()
+            raw_sec = spec.get("section") or h.get("section")
+            raw_br = spec.get("branch") or h.get("branch")
+            ev_date = spec.get("event_date")
+            doc_id = str(h.get("document_id") or "")
+            doc_title = str(spec.get("doc_title") or h.get("document_title") or "University Document")
+            ver_num = int(h.get("version_number") or 1)
+            src_sheet = None
+            src_page = None
+            src_row = None
+
+        hay_str = " ".join([
+            card_title,
+            doc_title,
+            summary,
+            rec_type.replace("_", " "),
+            str(h.get("question_text") or ""),
+            str(h.get("keywords_text") or ""),
+            " ".join(str(x) for x in (spec.get("entity_terms") or [])),
+            " ".join(f"{f.get('label', '')} {f.get('value', '')}" for f in fields),
+            str(spec.get("subject_name") or ""),
+            str(spec.get("subject_code") or ""),
+            str(spec.get("faculty") or ""),
+            str(spec.get("classrooms") or ""),
+        ])
+        sec_ok, sec_bonus = _section_matches_profile(raw_sec, raw_br, stu_branch, stu_sec, stu_srn, hay_str.upper())
+        if not sec_ok:
+            continue
+
+        cand_key = rid or f"{doc_id}:{rec_type}:{card_title.lower()}:{spec.get('sub_intent') or ''}"
+        if cand_key in seen_card_keys:
+            continue
+        seen_card_keys.add(cand_key)
+
+        candidates.append({
+            "card_key": rid or f"{doc_id}:{rec_type}:{card_title.lower()}",
+            "rec_type": rec_type,
+            "card_title": card_title,
+            "doc_id": doc_id,
+            "doc_title": doc_title,
+            "ver_num": ver_num,
+            "doc_cat": doc_cat or rec_type,
+            "fields": fields,
+            "summary": summary,
+            "event_date": str(ev_date) if ev_date else None,
+            "spec": spec,
+            "hay_low": hay_str.lower(),
+            "sec_bonus": sec_bonus,
+            "hit_score": float(h.get("score") or 0.0),
+            "src_sheet": src_sheet,
+            "src_page": src_page,
+            "src_row": src_row,
+        })
+
+    # Backward-compatible live records fallback when an older published record lacked rule_spec
+    for r in records:
+        rid = str(r.get("id") or "")
+        rtype = str(r.get("record_type") or "")
+        dcat = str(r.get("doc_category") or rtype or "")
+        if rtype == "academic_calendar" or dcat in ("syllabus", "subject_notes", "question_bank"):
+            continue
+        if rid and rid in seen_card_keys:
+            continue
+        fields = _fields_from_universal_record(r)
+        if not fields and not r.get("summary_text"):
+            continue
+        det = r.get("details") if isinstance(r.get("details"), dict) else {}
+        card_title = str(r.get("title") or "Record").strip()
+        hay_str = f"{card_title} {r.get('summary_text') or ''} {r.get('document_title') or ''} {rtype.replace('_', ' ')} {det}"
+        raw_sec = det.get("assigned_sections") or det.get("assigned_section") or r.get("section")
+        raw_br = det.get("department") or r.get("branch")
+        sec_ok, sec_bonus = _section_matches_profile(raw_sec, raw_br, stu_branch, stu_sec, stu_srn, hay_str.upper())
+        if not sec_ok:
+            continue
+        seen_card_keys.add(rid or card_title.lower())
+        candidates.append({
+            "card_key": rid or card_title.lower(),
+            "rec_type": rtype,
+            "card_title": card_title,
+            "doc_id": str(r.get("document_id") or ""),
+            "doc_title": str(r.get("document_title") or "University Document"),
+            "ver_num": int(r.get("version_number") or 1),
+            "doc_cat": dcat,
+            "fields": fields,
+            "summary": str(r.get("summary_text") or "").strip(),
+            "event_date": str(r.get("event_date") or "") or None,
+            "spec": {"intent": _detect_rule_intent(hay_str.lower())},
+            "hay_low": hay_str.lower(),
+            "sec_bonus": sec_bonus,
+            "hit_score": 0.0,
+            "src_sheet": r.get("source_sheet"),
+            "src_page": r.get("source_page"),
+            "src_row": r.get("source_row"),
+        })
+
+    scored_cards: list[tuple[float, int, dict[str, Any]]] = []
+    for c in candidates:
+        spec = c["spec"]
+        if c["rec_type"] == "timetable_subject":
+            if q_intent == "who" and not spec.get("faculty"):
+                continue
+            if q_intent == "where" and not spec.get("classrooms"):
+                continue
+            if q_intent == "when" and not spec.get("schedule_slots"):
+                continue
+            if q_intent == "code" and not spec.get("subject_code"):
+                continue
+        hay_toks = set(re.findall(r"[a-z0-9]{2,}", c["hay_low"]))
+        hay_stems = {_stem_rule_token(t) for t in hay_toks}
+        matched = sum(1 for st in focus_stems if st in hay_stems)
+        cov = matched / max(1, len(focus_stems))
+        # Strict precision guard: every 1-token focus query must match cleanly; multi-token needs >= 65% coverage
+        if len(focus_stems) == 1 and matched < 1:
+            continue
+        if len(focus_stems) >= 2 and (matched == 0 or cov < 0.65):
+            continue
+        intent_bonus = 0.0
+        if spec.get("sub_intent") == q_intent:
+            intent_bonus = 1.6
+        elif spec.get("intent") == q_intent:
+            intent_bonus = 0.9
+        # Give higher weight to record/title entity matches so unrelated noise words never outrank
+        core_low = " ".join([
+            c["card_title"],
+            str(spec.get("subject_name") or ""),
+            " ".join(str(x) for x in (spec.get("entity_terms") or [])),
+            " ".join(f"{f.get('label', '')} {f.get('value', '')}" for f in c["fields"]),
+        ]).lower()
+        core_stems = {_stem_rule_token(t) for t in re.findall(r"[a-z0-9]{2,}", core_low)}
+        core_hits = sum(1 for st in focus_stems if st in core_stems)
+        title_stems = {
+            _stem_rule_token(t)
+            for t in re.findall(r"[a-z0-9]{2,}", f"{c['card_title']} {spec.get('subject_name') or ''}".lower())
+            if t not in _RULE_QUERY_STOPWORDS
+        }
+        exact_title_bonus = (0.8 if (title_stems and focus_stems == title_stems) else 0.0) + (
+            (sum(1 for st in focus_stems if st in title_stems) / max(1, len(title_stems))) * 0.5 if title_stems else 0.0
+        )
+        total_score = (
+            matched * 2.2
+            + core_hits * 1.4
+            + c["sec_bonus"] * 1.2
+            + intent_bonus
+            + exact_title_bonus
+            + min(c["hit_score"], 4.0) * 0.35
+        )
+        scored_cards.append((total_score, core_hits, c))
+
+    if not scored_cards:
+        return None
+
+    scored_cards.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    top_score, _, top_card = scored_cards[0]
+
+    # Deduplicate same underlying entity (e.g. a timetable subject's 'when' & 'who' cards share card_key)
+    selected: list[dict[str, Any]] = []
+    used_keys: set[str] = set()
+    min_keep = top_score - (0.6 if len(top_card["fields"]) >= 2 or top_card["rec_type"] == "timetable_subject" else 1.2)
+    for sc, _ch, c in scored_cards:
+        if sc < max(2.2, min_keep):
+            continue
+        if c["card_key"] in used_keys:
+            continue
+        used_keys.add(c["card_key"])
+        selected.append(c)
+        if len(selected) >= 5:
+            break
+
+    if not selected:
+        return None
+
+    # Format Choice A clean verified response card uniformly across ALL document types
+    refs_out: list[SourceReference] = []
+    seen_refs: set[str] = set()
+    lines: list[str] = []
+
+    def _add_ref(card: dict[str, Any]) -> None:
+        did = card["doc_id"]
+        if did and did not in seen_refs:
+            seen_refs.add(did)
+            refs_out.append(
+                _ref_from_values(
+                    did,
+                    card["doc_title"],
+                    card["doc_cat"],
+                    card["ver_num"],
+                    card["src_sheet"],
+                    card["src_page"],
+                    card["src_row"],
+                )
+            )
+
+    if len(selected) == 1 and selected[0]["rec_type"] == "timetable_subject":
+        c = selected[0]
+        sp = c["spec"]
+        subj = sp.get("subject_name") or c["card_title"]
+        code = f" ({sp['subject_code']})" if sp.get("subject_code") else ""
+        sec_disp = sp.get("section") or stu_sec
+        fac = sp.get("faculty")
+        rms = sp.get("classrooms")
+        slots = list(sp.get("schedule_slots") or [])
+        if q_intent == "who" and fac:
+            lines.append(f"**{subj}**{code} for **{sec_disp}** is taught by **{fac}**.")
+        elif q_intent == "where" and rms:
+            lines.append(f"**{subj}**{code} for **{sec_disp}** is held in **{rms}**.")
+        elif q_intent == "code" and sp.get("subject_code"):
+            lines.append(f"The course code for **{subj}** ({sec_disp}) is **{sp['subject_code']}**.")
+        else:
+            lines.append(f"**{subj}**{code} Schedule ({sec_disp}):")
+        if fac and q_intent != "who":
+            lines.append(f"- **Faculty:** {fac}")
+        if rms and q_intent != "where":
+            lines.append(f"- **Classroom:** {rms}")
+        elif rms and q_intent == "who":
+            lines.append(f"- **Classroom:** {rms}")
+        if slots:
+            lines.append(f"- **Class Timings:** {', '.join(slots[:8])}")
+        _add_ref(c)
+        return "\n".join(lines), "university_records", refs_out
+
+    lines = [f"Here is the verified information from published university records ({profile['branch']} · {profile['section']}):"]
+    for c in selected:
+        date_note = f" *(Date: {c['event_date']})*" if c.get("event_date") else ""
+        flds = [f for f in c["fields"] if f.get("value")]
+        if len(flds) == 1 and flds[0]["label"] != "Fact":
+            lines.append(f"- **{flds[0]['label']}:** {flds[0]['value']}{date_note}")
+        elif len(flds) == 1 and flds[0]["label"] == "Fact":
+            lines.append(f"- {flds[0]['value']}{date_note}")
+        elif flds:
+            lines.append(f"**{c['card_title']}**{date_note} *({c['doc_title']})*")
+            for f in flds[:10]:
+                lines.append(f"- **{f['label']}:** {f['value']}")
+        elif c["summary"]:
+            lines.append(f"- **{c['card_title']}**{date_note} — {c['summary']}")
+        else:
+            lines.append(f"- **{c['card_title']}**{date_note}")
+        _add_ref(c)
+
+    return "\n".join(lines), "university_records", refs_out
 
 
 _GENERIC_QUERY_STOPWORDS = {

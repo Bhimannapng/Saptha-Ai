@@ -232,6 +232,7 @@ class InMemoryRepo:
         self.document_search_index = [q for q in self.document_search_index if q["version_id"] != version_id]
         for q in qs or []:
             self.document_search_index.append({
+                "rule_spec": {},
                 **q,
                 "id": q.get("id") or str(uuid.uuid4()),
                 "document_id": doc_id,

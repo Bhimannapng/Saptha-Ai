@@ -625,7 +625,15 @@ def test_c1_dynamic_category_auto_enrich_arbitrary_table_and_graceful_fallback(m
 
     ask_bus = client.post("/api/student/ask", headers=stu_h, json={"question": "What time does the Hebbal bus leave?"})
     assert ask_bus.status_code == 200
-    assert ask_bus.json()["source_type"] == "hybrid"
+    assert ask_bus.json()["source_type"] == "university_records"
+    assert ask_bus.json()["used_ai"] is False
+    assert "Hebbal" in ask_bus.json()["answer"]
+    assert "7:45" in ask_bus.json()["answer"]
+
+    ask_bus_open = client.post("/api/student/ask", headers=stu_h, json={"question": "Summarize and compare all bus routes and boarding points"})
+    assert ask_bus_open.status_code == 200
+    assert ask_bus_open.json()["source_type"] == "hybrid"
+    assert ask_bus_open.json()["used_ai"] is True
 
     # 1b. Dynamic unseen SRN personal sheet ("Bus Pass Status 2026") -> auto-matched with 0 AI & isolated per SRN!
     bus_pass_csv = (
@@ -967,3 +975,137 @@ def test_v070_wide_personal_sheet_all_columns_2stage_linked_search_and_scoped_pr
     assert "timetable_summary" not in captured_prompts[0]
     assert "exam_seating_summary" not in captured_prompts[0]
     assert "Caution Deposit" in captured_prompts[0]
+
+
+def test_v080_auto_rule_cards_timetable_gemini_fallback_and_typos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify v0.8.0 Gemini timetable fallback auto-generates paired Rule Cards, 0-token subject/faculty Q&A, typos, and open-ended synthesis routing."""
+    import base64
+    from fastapi.testclient import TestClient
+    from test_saptha_ai import FakeAIEngine, InMemoryRepo
+
+    from app.config import Settings
+    from app.main import create_app
+    from app.models import TimetableEntryExtracted, TimetableExtractionResult
+    from app.services.ai_engine import AIResult
+    from app.services.chat_service import clear_qa_cache
+
+    clear_qa_cache()
+    settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
+    repo = InMemoryRepo(srn_regex=settings.srn_regex)
+
+    class _PhotoTimetableAI(FakeAIEngine):
+        def extract_timetable(self, parsed, branch_hint=None, semester_hint=None, section_hint=None):
+            self.calls += 1
+            return AIResult(
+                data=TimetableExtractionResult(
+                    document_branch_hint="CSE",
+                    document_semester_hint=3,
+                    document_section_hint="CSE04",
+                    entries=[
+                        TimetableEntryExtracted(
+                            branch="CSE",
+                            semester=3,
+                            section="CSE04",
+                            day_of_week=2,
+                            subject_name="Artificial Intelligence (AI)",
+                            subject_code="25BECSE307",
+                            start_time="09:00",
+                            end_time="10:00",
+                            classroom="A603",
+                            faculty="Rachana R",
+                            confidence="high",
+                            needs_review=False,
+                        ),
+                        TimetableEntryExtracted(
+                            branch="CSE",
+                            semester=3,
+                            section="CSE04",
+                            day_of_week=0,
+                            subject_name="Computer Networks (CN)",
+                            subject_code="25BECSE306",
+                            start_time="10:00",
+                            end_time="11:00",
+                            classroom="A601",
+                            faculty="Dr Asha PN",
+                            confidence="high",
+                            needs_review=False,
+                        ),
+                    ],
+                ),
+                model_used="gemini-2.5-flash",
+                input_tokens=500,
+                output_tokens=180,
+                estimated_cost_usd=0.0004,
+                latency_ms=310,
+            )
+
+    ai = _PhotoTimetableAI()
+    app = create_app(custom_repo=repo, custom_ai_engine=ai)
+    tokens = {
+        "stu": {"uid": "fb_stu", "email": "kiran@gmail.com", "email_verified": True},
+        "admin": {"uid": "fb_adm", "email": "bhimanna2006@gmail.com", "email_verified": True},
+    }
+    monkeypatch.setattr("app.security.auth.verify_firebase_id_token", lambda tok, _s: tokens[tok])
+    client = TestClient(app)
+    admin_h = {"Authorization": "Bearer admin"}
+    stu_h = {"Authorization": "Bearer stu"}
+
+    assert client.put(
+        "/api/student/profile",
+        headers=stu_h,
+        json={"full_name": "Kiran Kumar", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+    ).status_code == 200
+
+    tiny_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII="
+    )
+    up = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "timetable", "title": "CSE 04 TIMETABLE"},
+        files={"file": ("cse04.png", tiny_png, "image/png")},
+    )
+    assert up.status_code == 200
+    doc_id = up.json()["document"]["id"]
+    assert up.json()["document"]["status"] == "awaiting_cloud_ai"
+
+    # Explicit Cloud Gemini fallback on image timetable MUST populate full subject/faculty/room Rule Cards (not just 4!)
+    fb = client.post(f"/api/admin/documents/{doc_id}/gemini-fallback?confirm=true", headers=admin_h)
+    assert fb.status_code == 200
+    fb_doc = fb.json()["document"]
+    assert len(fb_doc["search_questions"]) >= 8
+    assert any((q.get("rule_spec") or {}).get("engine") == "auto_rule_card" for q in fb_doc["search_questions"])
+
+    assert client.post(f"/api/admin/documents/{doc_id}/publish", headers=admin_h).status_code == 200
+    ai_before = ai.calls
+
+    # 1. Exact subject teacher / acronym / room lookups run at 0 AI tokens via Auto Rule Cards
+    for q_text, expected in (
+        ("Who teaches Artificial Intelligence?", "Rachana R"),
+        ("Who teaches AI?", "Rachana R"),
+        ("Which classroom is Artificial Intelligence in?", "A603"),
+        ("When do I have Computer Networks?", "Dr Asha PN"),
+    ):
+        ans = client.post("/api/student/ask", headers=stu_h, json={"question": q_text})
+        assert ans.status_code == 200
+        body = ans.json()
+        assert body["used_ai"] is False
+        assert body["source_type"] == "university_records"
+        assert expected in body["answer"]
+
+    # 2. Student typo "tommor claess" normalizes cleanly and runs through live Timetable Clock Engine (0 AI)
+    typo_res = client.post("/api/student/ask", headers=stu_h, json={"question": "tommor claess"})
+    assert typo_res.status_code == 200
+    assert typo_res.json()["used_ai"] is False
+    assert typo_res.json()["source_type"] == "university_records"
+    assert ai.calls == ai_before
+
+    # 3. Open-ended explanation / study request still routes cleanly to Gemini ("hybrid")
+    prep = client.post(
+        "/api/student/ask",
+        headers=stu_h,
+        json={"question": "Summarize and explain how I should prepare for Artificial Intelligence lectures"},
+    )
+    assert prep.status_code == 200
+    assert prep.json()["used_ai"] is True
+    assert prep.json()["source_type"] == "hybrid"

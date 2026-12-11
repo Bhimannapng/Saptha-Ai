@@ -1009,6 +1009,132 @@ def _synthesize_natural_questions_for_record(
         )
 
 
+_INTERNAL_RULE_DETAIL_KEYS: frozenset[str] = frozenset({
+    "extraction_method",
+    "entities",
+    "raw_fields",
+    "attribute",
+    "value",
+    "fact",
+    "heading",
+})
+
+_RULE_TERM_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "from", "into", "that", "this", "what", "when", "where",
+    "which", "who", "how", "are", "was", "were", "your", "our", "all", "any", "has", "have",
+    "not", "yes", "day", "time", "date", "info", "details", "general", "university", "college",
+    "sapthagiri", "nps", "snpsu", "semester", "sem", "department", "branch", "section",
+})
+
+
+_ACRONYM_CONNECTORS: frozenset[str] = frozenset({"and", "of", "the", "for", "in", "to", "on", "with", "&", "-"})
+
+
+def _subject_acronyms(name: str) -> list[str]:
+    """Derive generic initialisms (e.g. 'Artificial Intelligence' -> 'ai', 'Computer Networks' -> 'cn', 'Computer Organization and Architecture' -> 'coa')."""
+    out: list[str] = []
+    # 1. Explicit parenthetical codes like "(AI)", "(COA)"
+    for paren in re.findall(r"\(([A-Za-z0-9&/+ -]{2,14})\)", name or ""):
+        ac = re.sub(r"[^a-z0-9]", "", paren.lower())
+        if len(ac) >= 2 and ac not in _RULE_TERM_STOPWORDS and ac not in out:
+            out.append(ac)
+    # 2. Multi-word initialism skipping connector prepositions (works for any future subject)
+    words = [
+        w
+        for w in re.findall(r"[a-z]+", re.sub(r"\([^)]*\)", " ", name or "").lower())
+        if w not in _ACRONYM_CONNECTORS
+    ]
+    if 2 <= len(words) <= 6 and all(len(w) >= 2 for w in words):
+        init = "".join(w[0] for w in words)
+        if len(init) >= 2 and init not in _RULE_TERM_STOPWORDS and init not in out:
+            out.append(init)
+    return out
+
+
+def _extract_entity_terms(*parts: Any) -> list[str]:
+    """Collect deduplicated significant keywords & acronyms cleanly for Rule Card matching."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        text = str(part or "").strip()
+        if not text:
+            continue
+        for ac in _subject_acronyms(text):
+            if ac not in seen:
+                seen.add(ac)
+                out.append(ac)
+        for tok in re.findall(r"[a-z0-9]{2,}", text.lower()):
+            if tok in _RULE_TERM_STOPWORDS or tok in seen:
+                continue
+            seen.add(tok)
+            out.append(tok)
+            if len(out) >= 24:
+                return out
+    return out
+
+
+def _infer_rule_intent(rec_type: str, text_blob: str) -> str:
+    low = text_blob.lower()
+    if rec_type in ("proctor_directory", "faculty_directory"):
+        return "who"
+    if any(k in low for k in ("fee", "fees", "deposit", "amount", "fine", "balance", "dues", "rs", "inr", "tuition", "cost")):
+        return "how_much"
+    if any(k in low for k in ("phone", "mobile", "contact", "email", "helpline")):
+        return "contact"
+    if any(k in low for k in ("time", "timing", "deadline", "last date", "curfew", "when", "refund", "schedule", "pickup", "date")):
+        return "when"
+    if any(k in low for k in ("room", "cabin", "office", "venue", "block", "hall", "boarding", "location", "where")):
+        return "where"
+    if rec_type in ("exam_document",) or any(k in low for k in ("rule", "instruction", "policy", "guideline")):
+        return "rules"
+    return "lookup"
+
+
+def _build_record_rule_spec(rec: dict[str, Any], doc_title: str, intent: str | None = None) -> dict[str, Any]:
+    """Build a compact structured Rule Card payload from any extracted universal record."""
+    rec_type = str(rec.get("record_type") or "general")
+    rtitle = " ".join(str(rec.get("title") or doc_title).split())[:160]
+    det = rec.get("details") if isinstance(rec.get("details"), dict) else {}
+    fields: list[dict[str, str]] = []
+    if det.get("attribute") is not None and det.get("value") is not None and str(det.get("value")).strip():
+        fields.append({"label": str(det["attribute"]).strip(), "value": str(det["value"]).strip()})
+    elif det.get("fact") is not None and str(det.get("fact")).strip() and not any(k not in _INTERNAL_RULE_DETAIL_KEYS for k in det.keys()):
+        fields.append({"label": "Fact", "value": " ".join(str(det["fact"]).split()).strip()})
+    else:
+        for k, v in det.items():
+            if str(k) in _INTERNAL_RULE_DETAIL_KEYS or v is None:
+                continue
+            if isinstance(v, (dict, list)):
+                continue
+            sv = " ".join(str(v).split()).strip()
+            if not sv:
+                continue
+            label = str(k).replace("_", " ").title() if "_" in str(k) else str(k).strip()
+            fields.append({"label": label, "value": sv})
+
+    summary = " ".join(str(rec.get("summary_text") or "").split())[:360]
+    blob = " ".join([rtitle, summary, *(f"{f['label']} {f['value']}" for f in fields[:8])])
+    resolved_intent = intent or _infer_rule_intent(rec_type, blob)
+    entity_terms = _extract_entity_terms(
+        rtitle,
+        *(f"{f['label']} {f['value']}" for f in fields[:8]),
+        doc_title,
+        rec.get("section"),
+        rec.get("branch"),
+    )
+    return {
+        "engine": "auto_rule_card",
+        "intent": resolved_intent,
+        "record_type": rec_type,
+        "record_title": rtitle,
+        "doc_title": " ".join(str(doc_title or "").split())[:160],
+        "fields": fields[:12],
+        "summary": summary,
+        "event_date": str(rec.get("event_date") or "") or None,
+        "entity_terms": entity_terms[:20],
+    }
+
+
 def _expand_column_synonyms(col: str) -> str:
     """Expand unseen student sheet column headers with everyday student search words (no PII)."""
     low = col.lower()
@@ -1036,9 +1162,9 @@ def generate_search_questions(
     universal_records: list[dict[str, Any]] | None = None,
     student_records: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Deterministically generate non-duplicated, fact-only student search questions & keyword cues."""
+    """Deterministically generate non-duplicated, fact-only student search questions & paired Auto Rule Cards."""
     questions: list[dict[str, Any]] = []
-    seen_q: set[str] = set()
+    seen_q: set[tuple[str, str, int, str, str]] = set()
 
     dept = scope.get("department")
     sem = scope.get("semester")
@@ -1053,12 +1179,13 @@ def generate_search_questions(
         section: str | None = sec,
         hint_type: str = "structured_record",
         target_record_id: str | None = None,
+        rule_spec: dict[str, Any] | None = None,
     ) -> None:
         clean = " ".join(q_text.split()).strip()
         if len(clean) < 5:
             return
-        k = clean.lower()
-        if k in seen_q or len(questions) >= 250:
+        k = (clean.lower(), str(branch or ""), int(semester or 0), str(section or ""), str(target_record_id or ""))
+        if k in seen_q or len(questions) >= 245:
             return
         seen_q.add(k)
         questions.append({
@@ -1070,98 +1197,246 @@ def generate_search_questions(
             "section": section,
             "answer_hint_type": hint_type,
             "target_record_id": target_record_id,
+            "rule_spec": rule_spec or {},
         })
 
-    # 1. Proctor, Faculty, Exam, Key-Value, Prose Fact & Arbitrary Table Questions (linked directly via target_record_id)
+    # 1. Proctor, Faculty, Exam, Key-Value, Prose Fact & Arbitrary Table Questions + Auto Rule Cards
     for rec in (universal_records or [])[:60]:
         det = rec.get("details") or {}
         rec_id = str(rec.get("id") or "") or None
         r_branch = rec.get("branch") or dept
         r_sem = rec.get("semester") or sem
         r_sec = rec.get("section") or sec
+        base_rule = _build_record_rule_spec(rec, title)
+
+        def _rec_add(
+            qt: str,
+            kw: str = "",
+            branch: str | None = r_branch,
+            semester: int | None = r_sem,
+            section: str | None = r_sec,
+            hint_type: str = "structured_record",
+            target_record_id: str | None = rec_id,
+            _base: dict[str, Any] = base_rule,
+            _rid: str | None = rec_id,
+        ) -> None:
+            _add(
+                qt,
+                kw,
+                branch=branch,
+                semester=semester,
+                section=section,
+                hint_type=hint_type,
+                target_record_id=target_record_id or _rid,
+                rule_spec=_base,
+            )
+
         if rec.get("record_type") == "proctor_directory":
             pname = det.get("proctor_name") or rec.get("title") or ""
             assigned = det.get("assigned_sections") or r_sec or ""
             office = det.get("office_location")
             contact = " ".join(x for x in (det.get("email"), det.get("phone")) if x)
-            _add("Who is my proctor?", f"proctor mentor {pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+            _add("Who is my proctor?", f"proctor mentor {pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "who"})
             if assigned:
-                _add(f"Who is the proctor for {assigned}?", f"proctor {pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id)
-                _add(f"Show me {assigned} proctor details", f"{pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add(f"Who is the proctor for {assigned}?", f"proctor {pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "who"})
+                _add(f"Show me {assigned} proctor details", f"{pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "lookup"})
             if pname:
-                _add("Tell me my proctor's name", f"{pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id)
-                _add(f"Show proctor details for {pname}", f"proctor {pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add("Tell me my proctor's name", f"{pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "who"})
+                _add(f"Show proctor details for {pname}", f"proctor {pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "lookup"})
             if contact:
-                _add("How can I contact my proctor?", f"proctor contact phone email {pname} {contact}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add("How can I contact my proctor?", f"proctor contact phone email {pname} {contact}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "contact"})
             if r_branch or det.get("department"):
-                _add("What is my proctor's department?", f"{pname} {r_branch or det.get('department')}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add("What is my proctor's department?", f"{pname} {r_branch or det.get('department')}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "lookup"})
             if office:
-                _add("Where is my proctor's office?", f"proctor office cabin room {pname} {office}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add("Where is my proctor's office?", f"proctor office cabin room {pname} {office}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "where"})
         elif rec.get("record_type") == "faculty_directory":
             fname = det.get("faculty_name") or rec.get("title") or ""
             subj = det.get("subjects") or ""
             office = det.get("office_location") or ""
             contact = " ".join(x for x in (det.get("email"), det.get("phone")) if x)
             if fname:
-                _add(f"Show faculty details for {fname}", f"{fname} {subj} {office} {contact}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add(f"Show faculty details for {fname}", f"{fname} {subj} {office} {contact}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "lookup"})
             if subj:
-                _add(f"Who teaches {subj}?", f"faculty {fname} {subj}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add(f"Who teaches {subj}?", f"faculty {fname} {subj}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "who"})
             if office and fname:
-                _add(f"Where is {fname}'s office?", f"cabin office room {fname} {office}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add(f"Where is {fname}'s office?", f"cabin office room {fname} {office}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "where"})
         elif rec.get("record_type") == "exam_document":
             subj = det.get("subject") or rec.get("title") or ""
             dt = det.get("date") or rec.get("event_date") or ""
-            _add(f"What are the exam instructions and dates for {subj}?", f"exam {title} {subj} {dt}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+            _add(f"What are the exam instructions and dates for {subj}?", f"exam {title} {subj} {dt}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "rules"})
             if dt:
-                _add(f"When is the {subj} examination?", f"exam date {subj} {dt}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add(f"When is the {subj} examination?", f"exam date {subj} {dt}", r_branch, r_sem, r_sec, target_record_id=rec_id, rule_spec={**base_rule, "sub_intent": "when"})
         else:
             rtitle = rec.get("title") or title
-            det_keys = [str(k) for k in det.keys() if k not in ("extraction_method", "entities", "attribute", "value", "fact", "heading")] if isinstance(det, dict) else []
+            det_keys = [str(k) for k in det.keys() if k not in _INTERNAL_RULE_DETAIL_KEYS] if isinstance(det, dict) else []
             det_vals = [str(v) for k, v in det.items() if k not in ("extraction_method", "entities") and v] if isinstance(det, dict) else []
-            kw_extra = " ".join(det_vals[:6])
+            kw_extra = " ".join(f"{k} {det.get(k, '')}" for k in det_keys[:6]) + " " + " ".join(det_vals[:6])
             attr_name = det.get("attribute") if isinstance(det, dict) else None
             if attr_name:
-                _add(f"What is {attr_name} in {title}?", f"{title} {attr_name} {det.get('value', '')}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _rec_add(f"What is {attr_name} in {title}?", f"{title} {attr_name} {det.get('value', '')}")
             elif det_keys:
-                _add(f"What is {rtitle} in {title}?", f"{title} {rtitle} {' '.join(det_keys)} {kw_extra}", r_branch, r_sem, r_sec, target_record_id=rec_id)
-                if len(questions) < 60 and len(det_keys) >= 2:
-                    _add(f"Show {', '.join(det_keys[:3])} for {rtitle}", f"{title} {rtitle} {kw_extra}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _rec_add(f"What is {rtitle} in {title}?", f"{title} {rtitle} {' '.join(det_keys)} {kw_extra}")
+                if len(questions) < 90 and len(det_keys) >= 2:
+                    _rec_add(f"Show {', '.join(det_keys[:3])} for {rtitle}", f"{title} {rtitle} {kw_extra}")
             else:
-                _add(f"What does {rtitle} say?", f"{title} {rtitle} {rec.get('summary_text', '')[:180]}", r_branch, r_sem, r_sec, hint_type="structured_record", target_record_id=rec_id)
-            _synthesize_natural_questions_for_record(rec, title, r_branch, r_sem, r_sec, _add)
+                _rec_add(f"What does {rtitle} say?", f"{title} {rtitle} {rec.get('summary_text', '')[:180]}")
+            _synthesize_natural_questions_for_record(rec, title, r_branch, r_sem, r_sec, _rec_add)
 
-    # 2. Timetable questions (balanced across all sections & subjects)
+    # 2. Timetable questions + Per-(Section, Subject) Auto Rule Cards
     if doc_category == "timetable" and timetable_entries:
-        sections_seen = sorted({(e.get("branch"), e.get("semester"), e.get("section")) for e in timetable_entries if e.get("section")})
+        day_abbr = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        sections_seen = sorted({(e.get("branch"), int(e.get("semester") or sem or 1), e.get("section")) for e in timetable_entries if e.get("section")})
         for b, s_num, sec_code in sections_seen[:35]:
-            _add(f"What is my timetable for {sec_code}?", f"timetable schedule next class {b} sem {s_num} {sec_code}", b, s_num, sec_code)
-            _add(f"What classes does {sec_code} have today and tomorrow?", f"timetable classes schedule today tomorrow {sec_code}", b, s_num, sec_code)
-        subjs_seen = sorted({(e.get("subject_name"), e.get("subject_code") or "", bool(e.get("classroom")), bool(e.get("faculty"))) for e in timetable_entries if e.get("subject_name")})
-        for sname, scode, has_room, has_fac in subjs_seen[:35]:
-            _add(f"When do I have {sname} class?", f"timetable {sname} {scode}", dept, sem, sec)
-            if has_room:
-                _add(f"Which classroom is {sname} in?", f"classroom room {sname} {scode}", dept, sem, sec)
-            if has_fac:
-                _add(f"Who teaches {sname}?", f"faculty teacher {sname} {scode}", dept, sem, sec)
+            clock_rule = {"engine": "timetable_clock", "branch": b, "semester": s_num, "section": sec_code}
+            _add(f"What is my timetable for {sec_code}?", f"timetable schedule next class {b} sem {s_num} {sec_code}", b, s_num, sec_code, hint_type="timetable_section", rule_spec=clock_rule)
+            _add(f"What classes does {sec_code} have today and tomorrow?", f"timetable classes schedule today tomorrow {sec_code}", b, s_num, sec_code, hint_type="timetable_section", rule_spec=clock_rule)
+
+        grouped_subjs: dict[tuple[str | None, int | None, str | None, str], dict[str, Any]] = {}
+        for e in timetable_entries:
+            sname = " ".join(str(e.get("subject_name") or "").split()).strip()
+            if not sname:
+                continue
+            b = e.get("branch") or dept
+            s_num = int(e.get("semester") or sem or 1) if (e.get("semester") or sem) else None
+            sec_code = e.get("section") or sec
+            gkey = (b, s_num, sec_code, sname)
+            bucket = grouped_subjs.setdefault(gkey, {
+                "codes": [],
+                "faculties": [],
+                "rooms": [],
+                "slots": [],
+                "day_tokens": [],
+            })
+            sc = str(e.get("subject_code") or "").strip()
+            if sc and sc not in bucket["codes"]:
+                bucket["codes"].append(sc)
+            fac = " ".join(str(e.get("faculty") or "").split()).strip()
+            if fac and fac not in bucket["faculties"]:
+                bucket["faculties"].append(fac)
+            rm = " ".join(str(e.get("classroom") or "").split()).strip()
+            if rm and rm not in bucket["rooms"]:
+                bucket["rooms"].append(rm)
+            dow = e.get("day_of_week")
+            d_lbl = day_abbr[int(dow)] if isinstance(dow, int) and 0 <= int(dow) < 7 else ""
+            if d_lbl and d_lbl.lower() not in bucket["day_tokens"]:
+                bucket["day_tokens"].append(d_lbl.lower())
+            st = str(e.get("start_time") or "").strip()
+            et = str(e.get("end_time") or "").strip()
+            slot_txt = f"{d_lbl} {st}-{et}".strip()
+            if rm:
+                slot_txt = f"{slot_txt} ({rm})"
+            if slot_txt and slot_txt not in bucket["slots"]:
+                bucket["slots"].append(slot_txt)
+
+        multi_card_mode = len(grouped_subjs) <= 55
+        for (b, s_num, sec_code, sname), meta in sorted(grouped_subjs.items())[:120]:
+            scode = meta["codes"][0] if meta["codes"] else None
+            fac_str = ", ".join(meta["faculties"]) or None
+            room_str = ", ".join(meta["rooms"]) or None
+            slots = meta["slots"][:10]
+            subj_terms = _extract_entity_terms(sname, scode, fac_str, room_str, sec_code)
+            aliases = " ".join(_subject_acronyms(sname))
+            days_kw = " ".join(meta["day_tokens"])
+            base_tt_rule = {
+                "engine": "auto_rule_card",
+                "intent": "timetable_subject",
+                "record_type": "timetable_subject",
+                "record_title": sname,
+                "doc_title": title,
+                "branch": b,
+                "semester": s_num,
+                "section": sec_code,
+                "subject_name": sname,
+                "subject_code": scode,
+                "faculty": fac_str,
+                "classrooms": room_str,
+                "schedule_slots": slots,
+                "entity_terms": subj_terms[:20],
+            }
+            if multi_card_mode:
+                _add(
+                    f"When do I have {sname} class?",
+                    f"timetable schedule when timing day {sname} {scode or ''} {aliases} {days_kw} {sec_code or ''}",
+                    b,
+                    s_num,
+                    sec_code,
+                    hint_type="timetable_subject",
+                    rule_spec={**base_tt_rule, "sub_intent": "when"},
+                )
+                if room_str:
+                    _add(
+                        f"Which classroom is {sname} in?",
+                        f"classroom room lab hall where {sname} {scode or ''} {aliases} {room_str} {sec_code or ''}",
+                        b,
+                        s_num,
+                        sec_code,
+                        hint_type="timetable_subject",
+                        rule_spec={**base_tt_rule, "sub_intent": "where"},
+                    )
+                if fac_str:
+                    _add(
+                        f"Who teaches {sname}?",
+                        f"faculty teacher lecturer professor teaches who {sname} {scode or ''} {aliases} {fac_str} {sec_code or ''}",
+                        b,
+                        s_num,
+                        sec_code,
+                        hint_type="timetable_subject",
+                        rule_spec={**base_tt_rule, "sub_intent": "who"},
+                    )
+                if scode:
+                    _add(
+                        f"What is the subject code for {sname}?",
+                        f"subject course code {sname} {scode} {aliases} {sec_code or ''}",
+                        b,
+                        s_num,
+                        sec_code,
+                        hint_type="timetable_subject",
+                        rule_spec={**base_tt_rule, "sub_intent": "code"},
+                    )
+            else:
+                _add(
+                    f"When is {sname}, who teaches it, and which classroom?",
+                    f"timetable when who teaches faculty teacher classroom room code {sname} {scode or ''} {aliases} {fac_str or ''} {room_str or ''} {days_kw} {sec_code or ''}",
+                    b,
+                    s_num,
+                    sec_code,
+                    hint_type="timetable_subject",
+                    rule_spec=base_tt_rule,
+                )
 
     # 3. Exam Seating questions (exam/subject level — NOT 1722 per-SRN rows!)
     if doc_category == "exam_seating" and exam_seating_entries:
         combos = sorted({(e.get("exam_name") or title, e.get("subject_name") or "", e.get("subject_code") or "", e.get("exam_date") or "") for e in exam_seating_entries})
         for ex_name, sub_name, sub_code, ex_date in combos[:20]:
             kw = f"exam seating room seat {ex_name} {sub_name} {sub_code} {ex_date}"
-            _add(f"Where is my {ex_name} exam seating?", kw, dept, sem, sec)
+            _add(f"Where is my {ex_name} exam seating?", kw, dept, sem, sec, hint_type="exam_seating", rule_spec={"engine": "exam_seating"})
             if sub_name:
-                _add(f"Where is my {sub_name} exam seat?", kw, dept, sem, sec)
+                _add(f"Where is my {sub_name} exam seat?", kw, dept, sem, sec, hint_type="exam_seating", rule_spec={"engine": "exam_seating"})
             if ex_date:
-                _add(f"Which room is my exam on {ex_date}?", kw, dept, sem, sec)
+                _add(f"Which room is my exam on {ex_date}?", kw, dept, sem, sec, hint_type="exam_seating", rule_spec={"engine": "exam_seating"})
 
-    # 4. Academic Calendar questions
+    # 4. Academic Calendar questions + Auto Rule Cards
     if calendar_entries:
         for ev in calendar_entries[:35]:
             ev_t = ev.get("event_title") or ""
             ev_d = ev.get("start_date") or ""
             if ev_t:
-                _add(f"When is {ev_t}?", f"academic calendar holiday event date {ev_t} {ev_d}", dept, sem, sec)
+                cal_rule = {
+                    "engine": "auto_rule_card",
+                    "intent": "when",
+                    "record_type": "academic_calendar",
+                    "record_title": ev_t[:160],
+                    "doc_title": title[:160],
+                    "fields": [
+                        {"label": "Date", "value": str(ev_d)},
+                        *([{"label": "End Date", "value": str(ev["end_date"])}] if ev.get("end_date") and str(ev.get("end_date")) != str(ev_d) else []),
+                        *([{"label": "Event Type", "value": str(ev["event_type"])}] if ev.get("event_type") else []),
+                    ],
+                    "summary": str(ev.get("details") or ""),
+                    "event_date": str(ev_d) or None,
+                    "entity_terms": _extract_entity_terms(ev_t, ev.get("details"), title),
+                }
+                _add(f"When is {ev_t}?", f"academic calendar holiday event date {ev_t} {ev_d}", dept, sem, sec, rule_spec=cal_rule)
 
     # 5. Private Student Records cues (CATEGORY + ACTUAL COLUMN HEADER cues + synonyms — zero SRNs or personal values exposed!)
     if student_records:
@@ -1178,27 +1453,38 @@ def generate_search_questions(
                         seen_cols.add(kc.lower())
                         col_headers.append(kc)
         col_kw = " ".join(col_headers[:16])
+        sr_rule = {"engine": "private_srn_locker", "categories": cats}
         for c in cats:
             if c == "fees":
-                _add("What is my pending college fee?", f"pending fees balance due tuition payment {title} {col_kw}", dept, sem, sec, hint_type="student_record")
+                _add("What is my pending college fee?", f"pending fees balance due tuition payment {title} {col_kw}", dept, sem, sec, hint_type="student_record", rule_spec=sr_rule)
             elif c == "attendance":
-                _add("What is my attendance percentage?", f"attendance classes shortage percentage {title} {col_kw}", dept, sem, sec, hint_type="student_record")
+                _add("What is my attendance percentage?", f"attendance classes shortage percentage {title} {col_kw}", dept, sem, sec, hint_type="student_record", rule_spec=sr_rule)
             elif c == "marks":
-                _add("What are my semester marks or results?", f"marks cie see ia results sgpa cgpa pass fail score grade {title} {col_kw}", dept, sem, sec, hint_type="student_record")
+                _add("What are my semester marks or results?", f"marks cie see ia results sgpa cgpa pass fail score grade {title} {col_kw}", dept, sem, sec, hint_type="student_record", rule_spec=sr_rule)
             else:
-                _add(f"Show my personal {c} details in {title}", f"{c} {title} {col_kw}", dept, sem, sec, hint_type="student_record")
+                _add(f"Show my personal {c} details in {title}", f"{c} {title} {col_kw}", dept, sem, sec, hint_type="student_record", rule_spec=sr_rule)
         for col in col_headers[:15]:
             syn = _expand_column_synonyms(col)
-            _add(f"What is my {col} in {title}?", f"{title} {' '.join(cats)} {col} {syn} {col_kw}", dept, sem, sec, hint_type="student_record")
+            _add(f"What is my {col} in {title}?", f"{title} {' '.join(cats)} {col} {syn} {col_kw}", dept, sem, sec, hint_type="student_record", rule_spec=sr_rule)
             if syn:
-                _add(f"Check my {col}", f"{title} {col} {syn}", dept, sem, sec, hint_type="student_record")
+                _add(f"Check my {col}", f"{title} {col} {syn}", dept, sem, sec, hint_type="student_record", rule_spec=sr_rule)
 
     # 6. Key-Value relationships & General headings cues (works for any unseen notice/circular/handbook)
     for rel in (scope.get("relationships") or [])[:20]:
         rk = rel.get("relation") or ""
         rv = rel.get("value") or ""
         if rk and rv:
-            _add(f"What is the {rk} in {title}?", f"{title} {rk} {rv}", dept, sem, sec, hint_type="structured_record")
+            rel_rule = {
+                "engine": "auto_rule_card",
+                "intent": _infer_rule_intent("key_value", f"{rk} {rv}"),
+                "record_type": "key_value",
+                "record_title": rk[:160],
+                "doc_title": title[:160],
+                "fields": [{"label": rk, "value": rv}],
+                "summary": "",
+                "entity_terms": _extract_entity_terms(rk, rv, title),
+            }
+            _add(f"What is the {rk} in {title}?", f"{title} {rk} {rv}", dept, sem, sec, hint_type="structured_record", rule_spec=rel_rule)
 
     for h in (scope.get("headings") or [])[:15]:
         _add(f"Tell me about {h} in {title}", f"{title} {h} {doc_category}", dept, sem, sec, hint_type="chunk")

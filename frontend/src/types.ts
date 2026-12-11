@@ -243,6 +243,8 @@ export interface SearchQuestionEntry {
   semester?: number | null;
   section?: string | null;
   answer_hint_type?: string | null;
+  target_record_id?: string | null;
+  rule_spec?: Record<string, unknown>;
 }
 
 export interface DocumentDetail extends DocumentSummary {

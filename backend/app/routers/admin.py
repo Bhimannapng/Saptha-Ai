@@ -32,6 +32,7 @@ from app.services.file_parser import (
     validate_upload_file,
 )
 from app.services.universal_intelligence import (
+    _build_record_rule_spec,
     analyze_title_vs_content,
     build_compact_ai_preview,
     build_recommended_template_bytes,
@@ -161,15 +162,18 @@ def _maybe_auto_enrich_universal_document(
             else (ai_recs or base_records)
         )
 
-        # Merge deduplicated AI-generated student search questions with deterministic fact-based questions
+        # Merge deduplicated AI-generated student search questions with deterministic fact-based questions + Rule Cards
         merged_questions = list(base_questions)
         seen_q = {str(q.get("question_text") or "").strip().lower() for q in merged_questions}
         rec_token_index: list[tuple[str, set[str]]] = []
+        rec_rules_by_id: dict[str, dict[str, Any]] = {}
         for rec in merged_records:
             rid = str(rec.get("id") or "")
             if not rid:
                 continue
-            r_toks = set(re.findall(r"[a-z0-9]{3,}", f"{rec.get('title') or ''} {rec.get('summary_text') or ''}".lower()))
+            rec_rules_by_id[rid] = _build_record_rule_spec(rec, title)
+            det_str = json.dumps(rec.get("details") or {}, default=str) if isinstance(rec.get("details"), dict) else ""
+            r_toks = set(re.findall(r"[a-z0-9]{3,}", f"{rec.get('title') or ''} {rec.get('summary_text') or ''} {det_str}".lower()))
             if r_toks:
                 rec_token_index.append((rid, r_toks))
 
@@ -186,6 +190,7 @@ def _maybe_auto_enrich_universal_document(
                 if ov > best_ov:
                     best_ov = ov
                     best_rid = rid
+            matched_rid = best_rid if best_ov >= 1 else None
             merged_questions.append({
                 "question_text": clean_q[:300],
                 "keywords_text": f"{title} {eff_cat.replace('_', ' ')} {clean_q}"[:450],
@@ -194,7 +199,8 @@ def _maybe_auto_enrich_universal_document(
                 "semester": scope.get("semester"),
                 "section": scope.get("section"),
                 "answer_hint_type": "ai_generated_search",
-                "target_record_id": best_rid if best_ov >= 1 else None,
+                "target_record_id": matched_rid,
+                "rule_spec": rec_rules_by_id.get(matched_rid, {}) if matched_rid else {},
             })
 
         repo.log_ai_usage(
@@ -575,6 +581,29 @@ def _run_extraction(
                     d["end_time"] = et
                 entries.append(d)
             repo.set_document_status(doc_id, "validating_records", None)
+            tt_scope = {**scope}
+            if entries:
+                uniq_b = sorted({canonicalize_branch(e.get("branch")) for e in entries if e.get("branch")})
+                uniq_s = sorted({canonicalize_section(e.get("section"), branch=canonicalize_branch(e.get("branch"))) for e in entries if e.get("section")})
+                uniq_sem = sorted({int(e["semester"]) for e in entries if e.get("semester")})
+                if not tt_scope.get("department") and len(uniq_b) == 1:
+                    tt_scope["department"] = uniq_b[0]
+                if not tt_scope.get("section") and len(uniq_s) == 1:
+                    tt_scope["section"] = uniq_s[0]
+                if not tt_scope.get("semester") and len(uniq_sem) == 1:
+                    tt_scope["semester"] = uniq_sem[0]
+            if not tt_scope.get("department") and getattr(extracted, "document_branch_hint", None):
+                tt_scope["department"] = canonicalize_branch(extracted.document_branch_hint)
+            if not tt_scope.get("semester") and (getattr(extracted, "document_semester_hint", None) or semester_hint):
+                tt_scope["semester"] = getattr(extracted, "document_semester_hint", None) or semester_hint
+            if not tt_scope.get("section") and getattr(extracted, "document_section_hint", None):
+                tt_scope["section"] = canonicalize_section(extracted.document_section_hint, branch=tt_scope.get("department"))
+            sq_ai = generate_search_questions(
+                doc_category="timetable",
+                title=title,
+                scope=tt_scope,
+                timetable_entries=entries,
+            )
             summary = repo.save_timetable_extraction(
                 doc_id=doc_id,
                 version_id=version_id,
@@ -584,8 +613,17 @@ def _run_extraction(
                 estimated_cost_usd=total_cost + ai_res.estimated_cost_usd,
                 warnings=extracted.warnings,
                 entries=entries,
-                fallback_semester=semester_hint or 1,
+                fallback_semester=tt_scope.get("semester") or semester_hint or 1,
                 chunks=chunk_dicts,
+                summary_text=f"Extracted {len(entries)} timetable slot(s) via {ai_res.model_used} · {len(sq_ai)} search & Rule Card(s) generated.",
+                search_questions=sq_ai,
+                mismatch_warning=mismatch_warning,
+                structured_payload=tt_scope,
+                department=tt_scope.get("department"),
+                semester=tt_scope.get("semester"),
+                section=tt_scope.get("section"),
+                academic_year=tt_scope.get("academic_year"),
+                effective_date=tt_scope.get("effective_date"),
             )
             repo.log_ai_usage(
                 user_id=admin.user_id,
@@ -707,6 +745,12 @@ def _run_extraction(
                     custom_layout_map=layout_ai.data,
                 )
                 if mapped_ex:
+                    sq_map = generate_search_questions(
+                        doc_category="exam_seating",
+                        title=title,
+                        scope=scope,
+                        exam_seating_entries=mapped_ex,
+                    )
                     repo.set_document_status(doc_id, "validating_records", None)
                     summary = repo.save_exam_seating_extraction(
                         doc_id=doc_id,
@@ -718,7 +762,15 @@ def _run_extraction(
                         warnings=mapped_warnings,
                         entries=mapped_ex,
                         chunks=chunk_dicts,
-                        summary_text=f"Mapped layout via {layout_ai.model_used} (~{layout_ai.input_tokens} in / {layout_ai.output_tokens} out tokens) and extracted {len(mapped_ex)} seating record(s).",
+                        summary_text=f"Mapped layout via {layout_ai.model_used} and extracted {len(mapped_ex)} seating record(s) · {len(sq_map)} Rule Card(s).",
+                        search_questions=sq_map,
+                        mismatch_warning=mismatch_warning,
+                        structured_payload=scope,
+                        department=eff_branch,
+                        semester=eff_sem,
+                        section=eff_sec,
+                        academic_year=scope.get("academic_year"),
+                        effective_date=scope.get("effective_date"),
                     )
                     return {
                         **summary,
@@ -736,6 +788,12 @@ def _run_extraction(
                 d["start_time"] = normalize_hhmm(d.get("start_time"))
                 d["end_time"] = normalize_hhmm(d.get("end_time"))
                 entries.append(d)
+            sq_es = generate_search_questions(
+                doc_category="exam_seating",
+                title=title,
+                scope=scope,
+                exam_seating_entries=entries,
+            )
             repo.set_document_status(doc_id, "validating_records", None)
             summary = repo.save_exam_seating_extraction(
                 doc_id=doc_id,
@@ -747,6 +805,15 @@ def _run_extraction(
                 warnings=extracted.warnings,
                 entries=entries,
                 chunks=chunk_dicts,
+                summary_text=f"Extracted {len(entries)} seating record(s) via {ai_res.model_used} · {len(sq_es)} Rule Card(s).",
+                search_questions=sq_es,
+                mismatch_warning=mismatch_warning,
+                structured_payload=scope,
+                department=eff_branch,
+                semester=eff_sem,
+                section=eff_sec,
+                academic_year=scope.get("academic_year"),
+                effective_date=scope.get("effective_date"),
             )
             repo.log_ai_usage(
                 user_id=admin.user_id,

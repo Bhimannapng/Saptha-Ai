@@ -614,3 +614,4 @@ def test_v070_key_value_prose_facts_stacked_headers_and_linked_questions(local_c
     assert "how much" in q_blob or "deadline" in q_blob
     assert "where is" in q_blob
     assert "contact" in q_blob
+    assert all((q.get("rule_spec") or {}).get("engine") == "auto_rule_card" and (q.get("rule_spec") or {}).get("fields") for q in linked_qs)

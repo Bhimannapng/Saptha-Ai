@@ -2,6 +2,20 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.8.0] - 2026-12-11
+### Added & Improved
+- **Universal Auto Rule Cards (`db.py`, `universal_intelligence.py`, `models.py`, `frontend/src/types.ts`):**
+  - Added non-destructive `rule_spec JSONB NOT NULL DEFAULT '{}'::jsonb` column to `document_search_index` (`SCHEMA_DDL`, `_SEARCH_INDEX_UNNEST_COLS`, `get_document_detail`, `search_universal_context`, `SearchQuestionDraftUpdate`, and `SearchQuestionEntry`).
+  - Upgraded `generate_search_questions` (`backend` and synced `local_processor`) to automatically build structured **Auto Rule Cards** (`intent`, `entity_terms`, structured `fields`, `summary`, timetable `schedule_slots`/`faculty`/`classrooms`, prose facts, and multi-column Case 4 table rows) on every upload, plus section-scoped deduplication and subject initialism expansion (`Artificial Intelligence` → `ai`, `Computer Organization and Architecture` → `coa`, `Computer Networks` → `cn`, etc.).
+- **Cloud Gemini Fallback Timetable & Exam Seating Rule Generation (`admin.py`):**
+  - Updated `extract_timetable`, `TableLayoutMap`, and `extract_exam_seating` fallback branches to run `generate_search_questions` with inferred branch/semester/section scope and clear `"Awaiting explicit Admin Gemini consent..."` placeholder text automatically after Admin-approved Gemini extraction.
+- **Unified Zero-Hardcoding Rule Card Engine (`chat_service.py`):**
+  - Replaced separate hardcoded per-topic lookup blocks (`Proctor Directory`, `Faculty Directory`, `Key–Value` split) inside `_try_universal_structured_fast_path` with **one Unified Auto Rule Card Engine**, keeping only the 4 generic core capabilities: Domain/Typo Guard (added `"tommor"` → `"tomorrow"`, `"claess"`/`"clases"` → `"classes"`), Timetable Clock Calculator, Private SRN Locker, and Academic Calendar Date Calculator.
+  - Added precision guards (stem overlap, section/SRN isolation, missing-field protection for `who`/`where`/`when`/`code`, exact title tiebreaker separating `Data Structures` from `Data Structures Lab`, and open-ended `summarize`/`explain`/`compare` pass-through to Gemini).
+  - Delivers formatted `Choice A` answers for timetable subject/teacher/room queries and multi-column tables (e.g., Bus Routes) at `0` AI tokens (`used_ai=False`).
+- **Tests & Live Verification:**
+  - Added `test_v080_auto_rule_cards_timetable_gemini_fallback_and_typos` (`backend`: 22/22 passed), tightened `rule_spec` assertions (`local_processor`: 6/6 passed), rebuilt frontend cleanly (`tsc -b && vite build`), migrated live Neon schema safely, refreshed published `CSE 04 TIMETABLE` (`4 → 54` Search Questions & Auto Rule Cards), and verified 8 live Neon queries (`tommor claess`, `today classes`, `monday first class`, `Who teaches Artificial Intelligence?`, `Who teaches AI?`, `Which classroom is COA in?`, `When do I have Computer Networks?`, `What is the subject code for Data Structures?`) at `0` AI tokens.
+
 ## [0.7.0] - 2026-12-11
 ### Added & Improved
 - **Universal Prose, Key–Value & Stacked-Header Extraction (`universal_intelligence.py`, `admin.py`, `extractor.py`):**

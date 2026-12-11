@@ -397,11 +397,15 @@ SCHEMA_DDL: list[str] = [
         keywords_text TEXT NOT NULL DEFAULT '',
         answer_hint_type TEXT NOT NULL DEFAULT 'structured_record',
         target_record_id TEXT,
+        rule_spec JSONB NOT NULL DEFAULT '{}'::jsonb,
         search_vector TSVECTOR GENERATED ALWAYS AS (
             to_tsvector('english', coalesce(question_text, '') || ' ' || coalesce(keywords_text, ''))
         ) STORED,
         is_active BOOLEAN NOT NULL DEFAULT FALSE
     );
+    """,
+    """
+    ALTER TABLE document_search_index ADD COLUMN IF NOT EXISTS rule_spec JSONB NOT NULL DEFAULT '{}'::jsonb;
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_doc_search_active
@@ -575,6 +579,7 @@ _SEARCH_INDEX_UNNEST_COLS: list[tuple[str, str]] = [
     ("keywords_text", "text"),
     ("answer_hint_type", "text"),
     ("target_record_id", "text"),
+    ("rule_spec", "jsonb"),
 ]
 
 
@@ -1118,6 +1123,7 @@ class PostgresRepository:
                 " ".join(str(q.get("keywords_text") or "").split())[:500],
                 q.get("answer_hint_type") or "structured_record",
                 str(q["target_record_id"]) if q.get("target_record_id") else None,
+                q.get("rule_spec") or {},
             ))
         if params:
             with conn.cursor() as cur:
@@ -1896,7 +1902,7 @@ class PostgresRepository:
             sq_rows = conn.execute(
                 """
                 SELECT id, question_text, keywords_text, doc_category, branch, semester, section,
-                       answer_hint_type, target_record_id
+                       answer_hint_type, target_record_id, rule_spec
                 FROM document_search_index
                 WHERE version_id = %s
                 ORDER BY question_text ASC
@@ -2503,7 +2509,7 @@ class PostgresRepository:
                     q_rows = conn.execute(
                         """
                         SELECT q.document_id, q.doc_category, q.question_text, q.keywords_text,
-                               q.answer_hint_type, q.target_record_id,
+                               q.answer_hint_type, q.target_record_id, q.rule_spec,
                                d.title AS document_title, v.version_number,
                                (
                                    (CASE WHEN %s <> '' AND q.search_vector @@ to_tsquery('english', %s)
@@ -2537,7 +2543,7 @@ class PostgresRepository:
                     q_rows = conn.execute(
                         """
                         SELECT q.document_id, q.doc_category, q.question_text, q.keywords_text,
-                               q.answer_hint_type, q.target_record_id,
+                               q.answer_hint_type, q.target_record_id, q.rule_spec,
                                d.title AS document_title, v.version_number,
                                (
                                    ts_rank_cd(q.search_vector, to_tsquery('english', %s)) * 2.0

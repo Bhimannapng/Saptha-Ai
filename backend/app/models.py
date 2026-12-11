@@ -347,6 +347,8 @@ class SearchQuestionDraftUpdate(BaseModel):
     semester: int | None = None
     section: str | None = None
     answer_hint_type: str = "structured_record"
+    target_record_id: str | None = None
+    rule_spec: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReviewUpdateRequest(BaseModel):
