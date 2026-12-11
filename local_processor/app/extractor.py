@@ -636,7 +636,7 @@ def process_document_locally(
         "ocr_engine_used": ", ".join(sorted(ocr_engines)) if ocr_engines else None,
         "unreadable_sections": unreadable_sections,
         "warnings": list(dict.fromkeys(warnings)),
-        "extracted_tables": extracted_tables[:25],
+        "extracted_tables": extracted_tables[:50],
         "raw_extracted_text": raw_extracted_text[:60000],
         "chunks": chunks,
         "timetable_entries": timetable_entries,

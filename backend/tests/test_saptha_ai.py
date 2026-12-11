@@ -410,7 +410,7 @@ class InMemoryRepo:
             self.universal_records.append(
                 {
                     **r,
-                    "id": str(uuid.uuid4()),
+                    "id": str(r.get("id") or uuid.uuid4()),
                     "version_id": version_id,
                     "doc_category": doc_category,
                     "is_active": False,
@@ -524,7 +524,7 @@ class InMemoryRepo:
             for r in universal_records:
                 if r.get("needs_review"):
                     flagged += 1
-                self.universal_records.append({**r, "id": str(uuid.uuid4()), "version_id": version_id, "doc_category": doc_category, "is_active": False})
+                self.universal_records.append({**r, "id": str(r.get("id") or uuid.uuid4()), "version_id": version_id, "doc_category": doc_category, "is_active": False})
             entry_count += len(universal_records)
 
         sr_cnt = self._save_student_records(version_id, student_records)
@@ -849,7 +849,17 @@ class InMemoryRepo:
         doc_category_hints: set[str] | None = None,
     ) -> dict[str, Any]:
         import re as _re
-        tokens = [t.lower() for t in _re.findall(r"[a-zA-Z0-9]+", query or "") if len(t) >= 2]
+        stopwords = {
+            "what", "when", "where", "who", "which", "how", "is", "are", "was", "were",
+            "my", "our", "the", "for", "of", "in", "on", "to", "at", "by", "do", "does",
+            "did", "can", "could", "would", "please", "tell", "show", "give", "me",
+            "about", "with", "from", "any", "this", "that", "today", "tomorrow", "hey",
+        }
+        tokens = [
+            t.lower()
+            for t in _re.findall(r"[a-zA-Z0-9]+", query or "")
+            if len(t) >= 2 and t.lower() not in stopwords
+        ] or [t.lower() for t in _re.findall(r"[a-zA-Z0-9]+", query or "") if len(t) >= 2]
         matched_chunks = []
         sources: list[dict[str, Any]] = []
         search_hits = []
@@ -857,14 +867,20 @@ class InMemoryRepo:
             if not q.get("is_active"):
                 continue
             q_low = (q.get("question_text", "") + " " + q.get("keywords_text", "")).lower()
-            if any(t in q_low for t in tokens):
+            overlap = sum(1 for t in tokens if t in q_low)
+            if overlap > 0:
                 doc = self.documents.get(q["document_id"], {})
-                search_hits.append({**q, "document_title": doc.get("title", "Doc"), "version_number": 1})
+                search_hits.append({**q, "score": overlap, "document_title": doc.get("title", "Doc"), "version_number": 1})
+        search_hits.sort(key=lambda x: x.get("score", 0), reverse=True)
+        target_rec_ids = {str(h["target_record_id"]) for h in search_hits if h.get("target_record_id")}
+        hit_doc_ids = {str(h["document_id"]) for h in search_hits if h.get("document_id")}
         for c in self.document_chunks:
             if not c.get("is_active"):
                 continue
+            if c.get("extraction_method") == "srn_locked_table":
+                continue
             txt_low = (c["chunk_text"] + " " + (c.get("heading") or "")).lower()
-            if any(t in txt_low for t in tokens):
+            if any(t in txt_low for t in tokens) or c["document_id"] in hit_doc_ids:
                 doc = self.documents.get(c["document_id"], {})
                 loc = f"Page {c['source_page']}" if c.get("source_page") else (f"Slide {c['source_slide']}" if c.get("source_slide") else None)
                 matched_chunks.append({"document_title": doc.get("title", "Doc"), "doc_category": doc.get("doc_category", "unclassified"), "source_location": loc, "text": c["chunk_text"]})
@@ -888,7 +904,7 @@ class InMemoryRepo:
                 })
         canon_b = canonicalize_branch(branch)
         canon_s = canonicalize_section(section, branch=canon_b)
-        active_univ = []
+        scored_univ: list[tuple[float, dict[str, Any]]] = []
         for r in self.universal_records:
             if not r.get("is_active"):
                 continue
@@ -899,8 +915,13 @@ class InMemoryRepo:
             ver = self.versions.get(r["version_id"], {})
             doc_id = ver.get("document_id", "")
             doc = self.documents.get(doc_id, {})
-            active_univ.append({**r, "document_id": doc_id, "document_title": doc.get("title", "Document"), "version_number": 1})
-        matched_records = cal_records + active_univ
+            rec_item = {**r, "document_id": doc_id, "document_title": doc.get("title", "Document"), "version_number": 1}
+            blob = f"{r.get('title') or ''} {r.get('summary_text') or ''} {r.get('details') or ''}".lower()
+            tok_score = sum(1.0 for t in tokens if t in blob)
+            sc = (3.5 if str(r.get("id") or "") in target_rec_ids else 0.0) + (1.2 if doc_id in hit_doc_ids else 0.0) + tok_score
+            scored_univ.append((sc, rec_item))
+        scored_univ.sort(key=lambda x: x[0], reverse=True)
+        matched_records = cal_records + [item for _, item in scored_univ]
         for mr in matched_records:
             did = mr.get("document_id", "")
             if did and not any(s["document_id"] == did for s in sources):

@@ -2,6 +2,19 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.7.0] - 2026-12-11
+### Added & Improved
+- **Universal Prose, Key–Value & Stacked-Header Extraction (`universal_intelligence.py`, `admin.py`, `extractor.py`):**
+  - Added `_merge_stacked_headers` for 2-line split table headings, `_is_key_value_two_col_table` (supporting 1-row and multi-row 2-column callout tables), and `_extract_prose_and_relationship_facts` to turn notice deadlines, bullet rules, fees, venues, and contacts into individual structured records.
+  - Fixed empty column maps skipping arbitrary tables in `extract_universal_structured_payloads`, prevented `"attendance verification"` inside notices from overriding notice classification, skipped pipe/heading lines cleanly, and raised `extracted_tables` local slice from `25` to `50`.
+- **Direct 2-Stage Linked Search Questions & `university_records` FTS (`db.py`, `universal_intelligence.py`, `admin.py`):**
+  - Pre-assigned record UUIDs and linked both deterministic (`_synthesize_natural_questions_for_record`) and Gemini-enriched search questions directly via `target_record_id` (raised per-document cap to `250`, exposed `target_record_id` in `get_document_detail`).
+  - Added `search_vector` (`TSVECTOR`) + `idx_univ_records_fts` GIN index on `university_records` and upgraded `search_universal_context` into a 2-stage pipeline where matched search questions directly pull exact linked records and winning document chunks.
+- **Complete Personal Records & Scoped Zero-Bloat Answers (`chat_service.py`, `ai_engine.py`):**
+  - Removed the `[:8]` personal-record column cap (rendering up to `30` fields clearly with query-matched columns sorted first in bold), added deterministic Section D lookup for Key–Value and bullet/deadline facts at `0` AI tokens, and cleaned `_try_private_student_records_fast_path` / `_PERSONAL_TOPIC_STOPWORDS` so public `"coordinator contact number"` queries never collide with personal Proctor phone numbers.
+  - Trimmed irrelevant `timetable_summary` and `exam_seating_summary` JSON payloads from non-schedule/non-exam Gemini prompts in `GeminiAIEngine.answer_student_question`.
+- **Tests:** Added `test_v070_key_value_prose_facts_stacked_headers_and_linked_questions` (`local_processor`: 6/6 passed) and `test_v070_wide_personal_sheet_all_columns_2stage_linked_search_and_scoped_prompt` (`backend`: 21/21 passed), plus verified live against Neon PostgreSQL and Neon S3.
+
 ## [0.6.3] - 2026-12-11
 ### Fixed & Improved
 - **Strict Personal Record Isolation & Honest Unavailable Responses (`chat_service.py`):**

@@ -343,7 +343,29 @@ class GeminiAIEngine:
             "3. If university data is missing for what the student asks, clearly say that the requested university record is unavailable.\n"
             "4. When answering general university-academic concepts not covered by uploaded documents, label them clearly as General Academic Guidance (not from university records).\n"
             "5. If conflicting active documents are noted, mention the conflict clearly with dates/versions rather than guessing.\n"
-            "6. Use 12-hour readable times (e.g., 10:00 AM - 11:00 AM) and cite document titles/locations when available.\n"
+            "6. Put the direct answer first, use clear bullet points and 12-hour readable times (e.g., 10:00 AM - 11:00 AM), never omit asked fields from wide records, and cite document titles/locations when available.\n"
+        )
+
+        q_low = (question or "").lower()
+        has_univ_evidence = bool(
+            universal_context
+            and (
+                universal_context.get("records")
+                or universal_context.get("chunks")
+                or universal_context.get("student_records")
+            )
+        )
+        wants_tt = (not has_univ_evidence) or any(
+            k in q_low
+            for k in (
+                "timetable", "time table", "class", "classes", "lecture", "period",
+                "lab", "schedule", "subject", "faculty", "teacher", "today", "tomorrow",
+                "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+            )
+        )
+        wants_exam = (not has_univ_evidence) or any(
+            k in q_low
+            for k in ("exam", "seating", "seat", "hall", "room", "ia", "cie", "see", "invigilator")
         )
 
         context_payload: dict[str, Any] = {
@@ -356,28 +378,37 @@ class GeminiAIEngine:
             },
             "current_ist_time": timetable_context["ist_readable"],
             "today_day": timetable_context["today_day_name"],
-            "timetable_summary": {
+        }
+        if wants_tt:
+            context_payload["timetable_summary"] = {
                 "has_timetable": timetable_context["has_timetable"],
                 "current_class": timetable_context["current_class"],
                 "next_class": timetable_context["next_class"],
                 "next_class_when": timetable_context["next_class_when"],
                 "today_classes": timetable_context["today_classes"],
                 "tomorrow_classes": timetable_context["tomorrow_classes"],
-            },
-            "exam_seating_summary": {
+            }
+        if wants_exam:
+            context_payload["exam_seating_summary"] = {
                 "has_seating": seating_context["has_seating"],
                 "today_exams": seating_context.get("today", []),
                 "upcoming_exams": seating_context["upcoming"],
                 "all_seating_for_srn": seating_context["all_entries"],
-            },
-        }
+            }
         if universal_context:
             if universal_context.get("student_records"):
                 context_payload["student_private_records"] = universal_context["student_records"][:10]
-            context_payload["relevant_university_records"] = universal_context.get("records", [])[:10]
+            context_payload["relevant_university_records"] = universal_context.get("records", [])[:12]
             context_payload["relevant_document_chunks"] = universal_context.get("chunks", [])[:8]
             if universal_context.get("search_hits"):
-                context_payload["relevant_search_questions"] = universal_context["search_hits"][:6]
+                context_payload["relevant_search_questions"] = [
+                    {
+                        "question_text": h.get("question_text"),
+                        "document_title": h.get("document_title"),
+                        "target_record_id": h.get("target_record_id"),
+                    }
+                    for h in universal_context["search_hits"][:6]
+                ]
             if universal_context.get("conflicts"):
                 context_payload["detected_conflicts"] = universal_context["conflicts"]
 

@@ -354,6 +354,15 @@ SCHEMA_DDL: list[str] = [
     ALTER TABLE university_records ADD COLUMN IF NOT EXISTS entities JSONB NOT NULL DEFAULT '{}'::jsonb;
     """,
     """
+    ALTER TABLE university_records ADD COLUMN IF NOT EXISTS search_vector TSVECTOR GENERATED ALWAYS AS (
+        to_tsvector('english', coalesce(title, '') || ' ' || coalesce(summary_text, ''))
+    ) STORED;
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_univ_records_fts
+    ON university_records USING GIN (search_vector);
+    """,
+    """
     CREATE TABLE IF NOT EXISTS student_records (
         id UUID PRIMARY KEY,
         version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
@@ -1431,7 +1440,7 @@ class PostgresRepository:
             if records:
                 rec_params = [
                     (
-                        str(uuid.uuid4()),
+                        str(r.get("id") or uuid.uuid4()),
                         version_id,
                         doc_category,
                         r.get("record_type") or "general",
@@ -1652,7 +1661,7 @@ class PostgresRepository:
                     if r.get("needs_review"):
                         flagged += 1
                     u_params.append((
-                        str(uuid.uuid4()),
+                        str(r.get("id") or uuid.uuid4()),
                         version_id,
                         doc_category,
                         r.get("record_type") or "general",
@@ -1886,11 +1895,12 @@ class PostgresRepository:
             ).fetchall()
             sq_rows = conn.execute(
                 """
-                SELECT id, question_text, keywords_text, doc_category, branch, semester, section, answer_hint_type
+                SELECT id, question_text, keywords_text, doc_category, branch, semester, section,
+                       answer_hint_type, target_record_id
                 FROM document_search_index
                 WHERE version_id = %s
                 ORDER BY question_text ASC
-                LIMIT 150
+                LIMIT 250
                 """,
                 (ver_id,),
             ).fetchall()
@@ -2550,22 +2560,33 @@ class PostgresRepository:
                     q_rows = []
                 search_hits = [_serialize_row(r) or {} for r in q_rows]
 
-            # 2. Structured university_records scored across title + summary_text + category + branch/section
-            like_pats = [f"%{t}%" for t in tokens[:5]]
-            like_sql = " OR ".join(["r.title ILIKE %s OR r.summary_text ILIKE %s" for _ in like_pats]) or "TRUE"
-            rec_params_list: list[Any] = [hints_list, hints_list, canon_section, canon_branch]
-            if has_trgm:
-                trgm_expr = " + word_similarity(%s, r.title || ' ' || r.summary_text)"
-                rec_params_list.append(short_q)
-            else:
-                trgm_expr = ""
-            rec_params_list.extend([canon_branch, semester, canon_section])
-            for lp in like_pats:
-                rec_params_list.extend([lp, lp])
-            rec_params_list.append(limit_records)
-            rec_rows = conn.execute(
-                f"""
-                SELECT r.record_type, r.title, r.branch, r.semester, r.section, r.event_date,
+            # Derive directly linked record IDs & document IDs from matched search questions (2-stage retrieval)
+            target_rec_ids = list(
+                dict.fromkeys(str(h["target_record_id"]) for h in search_hits if h.get("target_record_id"))
+            )[:12]
+            hit_doc_ids = list(
+                dict.fromkeys(
+                    str(h["document_id"])
+                    for h in search_hits
+                    if h.get("document_id") and float(h.get("score") or 0.0) >= 0.45
+                )
+            )[:5]
+            strong_hit_doc_ids = list(
+                dict.fromkeys(
+                    str(h["document_id"])
+                    for h in search_hits
+                    if h.get("document_id") and float(h.get("score") or 0.0) >= 0.65
+                )
+            )[:3]
+
+            # 2. Structured university_records: 2-stage search-question link + TSVECTOR + pg_trgm + category/scope boost
+            like_pats = [f"%{t}%" for t in tokens[:6]]
+            like_sql = " OR ".join(["r.title ILIKE %s OR r.summary_text ILIKE %s" for _ in like_pats]) or "FALSE"
+            or_trgm_where = " OR word_similarity(%s, r.title || ' ' || r.summary_text) > 0.30" if has_trgm else ""
+            order_trgm_expr = " + word_similarity(%s, r.title || ' ' || r.summary_text)" if has_trgm else ""
+
+            rec_sql = f"""
+                SELECT r.id::text AS id, r.record_type, r.title, r.branch, r.semester, r.section, r.event_date,
                        r.details, r.summary_text, r.source_sheet, r.source_page, r.source_slide,
                        r.source_row, r.source_cell, r.doc_category,
                        d.id AS document_id, d.title AS document_title, v.version_number, v.published_at
@@ -2576,25 +2597,49 @@ class PostgresRepository:
                   AND (r.branch IS NULL OR r.branch = %s)
                   AND (r.semester IS NULL OR r.semester = %s)
                   AND (r.section IS NULL OR r.section = %s)
-                  AND ({like_sql})
+                  AND (
+                      (CARDINALITY(%s::text[]) > 0 AND r.id::text = ANY(%s::text[]))
+                      OR (CARDINALITY(%s::text[]) > 0 AND d.id::text = ANY(%s::text[]))
+                      OR (%s <> '' AND r.search_vector @@ to_tsquery('english', %s))
+                      {or_trgm_where}
+                      OR ({like_sql})
+                  )
                 ORDER BY
                     (
-                        (CASE WHEN CARDINALITY(%s::text[]) > 0 AND r.doc_category = ANY(%s::text[]) THEN 1.2 ELSE 0.0 END)
-                        + (CASE WHEN r.section = %s THEN 0.8 WHEN r.branch = %s THEN 0.4 ELSE 0.0 END)
-                        {trgm_expr}
+                        (CASE WHEN CARDINALITY(%s::text[]) > 0 AND r.id::text = ANY(%s::text[]) THEN 3.2 ELSE 0.0 END)
+                        + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND d.id::text = ANY(%s::text[]) THEN 1.1 ELSE 0.0 END)
+                        + (CASE WHEN %s <> '' AND r.search_vector @@ to_tsquery('english', %s)
+                                THEN ts_rank_cd(r.search_vector, to_tsquery('english', %s)) * 2.2 ELSE 0.0 END)
+                        + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND r.doc_category = ANY(%s::text[]) THEN 1.0 ELSE 0.0 END)
+                        + (CASE WHEN r.section = %s THEN 0.7 WHEN r.branch = %s THEN 0.35 ELSE 0.0 END)
+                        {order_trgm_expr}
                     ) DESC,
                     v.published_at DESC NULLS LAST
                 LIMIT %s
-                """,
-                # Re-order params cleanly matching SELECT ORDER BY vs WHERE clauses:
-                [canon_branch, semester, canon_section]
-                + [p for lp in like_pats for p in (lp, lp)]
-                + [hints_list, hints_list, canon_section, canon_branch]
+                """
+            rec_params: list[Any] = (
+                [canon_branch, semester, canon_section, target_rec_ids, target_rec_ids, hit_doc_ids, hit_doc_ids, or_ts, or_ts]
                 + ([short_q] if has_trgm else [])
-                + [limit_records],
-            ).fetchall()
+                + [p for lp in like_pats for p in (lp, lp)]
+                + [
+                    target_rec_ids,
+                    target_rec_ids,
+                    hit_doc_ids,
+                    hit_doc_ids,
+                    or_ts,
+                    or_ts,
+                    or_ts,
+                    hints_list,
+                    hints_list,
+                    canon_section,
+                    canon_branch,
+                ]
+                + ([short_q] if has_trgm else [])
+                + [limit_records]
+            )
+            rec_rows = conn.execute(rec_sql, rec_params).fetchall()
 
-            # 3. Document chunks with flexible OR FTS + pg_trgm similarity + category/scope weighting
+            # 3. Document chunks with 2-stage winning document pull + FTS + pg_trgm similarity + category/scope weighting
             if has_trgm:
                 chunk_rows = conn.execute(
                     """
@@ -2605,6 +2650,7 @@ class PostgresRepository:
                                (CASE WHEN %s <> '' AND c.search_vector @@ to_tsquery('english', %s)
                                      THEN ts_rank_cd(c.search_vector, to_tsquery('english', %s)) * 2.0 ELSE 0.0 END)
                                + word_similarity(%s, c.chunk_text) * 1.4
+                               + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND d.id::text = ANY(%s::text[]) THEN 1.1 ELSE 0.0 END)
                                + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND d.doc_category = ANY(%s::text[]) THEN 0.6 ELSE 0.0 END)
                                + (CASE WHEN d.department = %s THEN 0.35 ELSE 0.0 END)
                                + (CASE WHEN d.semester = %s THEN 0.25 ELSE 0.0 END)
@@ -2613,27 +2659,31 @@ class PostgresRepository:
                     JOIN document_versions v ON v.id = c.version_id
                     JOIN uploaded_documents d ON d.id = v.document_id
                     WHERE c.is_active = TRUE
+                      AND (c.extraction_method IS NULL OR c.extraction_method <> 'srn_locked_table')
                       AND (
                           (%s <> '' AND c.search_vector @@ to_tsquery('english', %s))
                           OR word_similarity(%s, c.chunk_text) > 0.28
+                          OR (CARDINALITY(%s::text[]) > 0 AND d.id::text = ANY(%s::text[]))
                       )
                     ORDER BY rank_score DESC, v.published_at DESC NULLS LAST
                     LIMIT %s
                     """,
                     (
-                        or_ts, or_ts, or_ts, short_q,
+                        or_ts, or_ts, or_ts, short_q, strong_hit_doc_ids, strong_hit_doc_ids,
                         hints_list, hints_list, canon_branch, semester,
-                        or_ts, or_ts, short_q, limit_chunks,
+                        or_ts, or_ts, short_q, strong_hit_doc_ids, strong_hit_doc_ids, limit_chunks,
                     ),
                 ).fetchall()
-            elif or_ts:
+            elif or_ts or strong_hit_doc_ids:
                 chunk_rows = conn.execute(
                     """
                     SELECT c.heading, c.source_sheet, c.source_page, c.source_slide, c.source_row, c.source_cell,
                            c.chunk_text, d.id AS document_id, d.title AS document_title, d.doc_category,
                            v.version_number, v.published_at,
                            (
-                               ts_rank_cd(c.search_vector, to_tsquery('english', %s)) * 2.0
+                               (CASE WHEN %s <> '' AND c.search_vector @@ to_tsquery('english', %s)
+                                     THEN ts_rank_cd(c.search_vector, to_tsquery('english', %s)) * 2.0 ELSE 0.0 END)
+                               + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND d.id::text = ANY(%s::text[]) THEN 1.1 ELSE 0.0 END)
                                + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND d.doc_category = ANY(%s::text[]) THEN 0.6 ELSE 0.0 END)
                                + (CASE WHEN d.department = %s THEN 0.35 ELSE 0.0 END)
                                + (CASE WHEN d.semester = %s THEN 0.25 ELSE 0.0 END)
@@ -2642,11 +2692,19 @@ class PostgresRepository:
                     JOIN document_versions v ON v.id = c.version_id
                     JOIN uploaded_documents d ON d.id = v.document_id
                     WHERE c.is_active = TRUE
-                      AND c.search_vector @@ to_tsquery('english', %s)
+                      AND (c.extraction_method IS NULL OR c.extraction_method <> 'srn_locked_table')
+                      AND (
+                          (%s <> '' AND c.search_vector @@ to_tsquery('english', %s))
+                          OR (CARDINALITY(%s::text[]) > 0 AND d.id::text = ANY(%s::text[]))
+                      )
                     ORDER BY rank_score DESC, v.published_at DESC NULLS LAST
                     LIMIT %s
                     """,
-                    (or_ts, hints_list, hints_list, canon_branch, semester, or_ts, limit_chunks),
+                    (
+                        or_ts, or_ts, or_ts, strong_hit_doc_ids, strong_hit_doc_ids,
+                        hints_list, hints_list, canon_branch, semester,
+                        or_ts, or_ts, strong_hit_doc_ids, strong_hit_doc_ids, limit_chunks,
+                    ),
                 ).fetchall()
             else:
                 chunk_rows = []
@@ -2664,7 +2722,9 @@ class PostgresRepository:
                         FROM document_chunks c
                         JOIN document_versions v ON v.id = c.version_id
                         JOIN uploaded_documents d ON d.id = v.document_id
-                        WHERE c.is_active = TRUE AND ({like_clauses})
+                        WHERE c.is_active = TRUE
+                          AND (c.extraction_method IS NULL OR c.extraction_method <> 'srn_locked_table')
+                          AND ({like_clauses})
                         ORDER BY v.published_at DESC NULLS LAST
                         LIMIT %s
                         """,
@@ -2678,7 +2738,11 @@ class PostgresRepository:
                 FROM uploaded_documents d
                 JOIN document_versions v ON v.document_id = d.id
                 WHERE v.is_active = TRUE
-                  AND d.doc_category IN ('academic_calendar', 'exam_timetable', 'rules', 'proctor_directory', 'fee_rules')
+                  AND d.doc_category IN (
+                      'academic_calendar', 'exam_timetable', 'rules', 'proctor_directory',
+                      'fee_rules', 'exam_results', 'academic_performance', 'attendance',
+                      'hostel_rules', 'bus_schedule'
+                  )
                 GROUP BY d.doc_category
                 HAVING COUNT(DISTINCT d.id) > 1
                 """

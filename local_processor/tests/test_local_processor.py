@@ -532,3 +532,85 @@ def test_wrapped_srn_header_only_preview_and_column_search_questions(local_clien
     assert "25SUUBECS0211" not in preview
     assert "Team Nova" not in preview
     assert "Team Atlas" not in preview
+
+
+
+def test_v070_key_value_prose_facts_stacked_headers_and_linked_questions(local_client):
+    """Verify v0.7.0 Key-Value 2-col table, prose deadline/bullet facts, stacked 2-row headers, and linked search questions."""
+    import io
+    from docx import Document
+
+    client, tok = local_client
+    hdrs = {"Authorization": "Bearer valid-admin-jwt", "X-Local-Pairing-Token": tok}
+
+    doc = Document()
+    doc.add_heading("SNPSU Annual Tech Fest Circular", level=1)
+    doc.add_paragraph("Registration Deadline: 2026-12-22")
+    doc.add_paragraph("- Caution deposit of ₹250 is refundable after attending both sessions.")
+    doc.add_paragraph("- Students must carry their university ID card to enter the auditorium.")
+
+    # 2-column Key-Value info box
+    kv_tbl = doc.add_table(rows=3, cols=2)
+    kv_rows = [
+        ["Particulars", "Details"],
+        ["Main Venue", "Block B Auditorium"],
+        ["Student Helpline", "+91 9876543210"],
+    ]
+    for ri, rv in enumerate(kv_rows):
+        for ci, v in enumerate(rv):
+            kv_tbl.cell(ri, ci).text = v
+
+    # Stacked 2-row table headers
+    st_tbl = doc.add_table(rows=4, cols=3)
+    st_rows = [
+        ["Lab", "Sub", "Room"],
+        ["Batch", "Code", "No"],
+        ["B1", "25CSL36", "CL-204"],
+        ["B2", "25CSL37", "CL-205"],
+    ]
+    for ri, rv in enumerate(st_rows):
+        for ci, v in enumerate(rv):
+            st_tbl.cell(ri, ci).text = v
+
+    buf = io.BytesIO()
+    doc.save(buf)
+
+    resp = client.post(
+        "/local/process",
+        headers=hdrs,
+        data={"doc_category": "auto", "title": "Annual Tech Fest Circular"},
+        files={
+            "file": (
+                "tech_fest.docx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+
+    urecs = body["universal_records"]
+    rec_ids = {r.get("id") for r in urecs if r.get("id")}
+    assert len(rec_ids) == len(urecs) and len(urecs) >= 6
+
+    all_summaries = " | ".join(r.get("summary_text", "") for r in urecs)
+    assert "Block B Auditorium" in all_summaries
+    assert "+91 9876543210" in all_summaries
+    assert "2026-12-22" in all_summaries
+    assert "₹250" in all_summaries
+
+    # Stacked headers merged cleanly ("Lab Batch", "Sub Code", "Room No")
+    stacked_hits = [r for r in urecs if isinstance(r.get("details"), dict) and "Sub Code" in r["details"]]
+    assert len(stacked_hits) == 2
+    assert stacked_hits[0]["details"]["Lab Batch"] == "B1"
+    assert stacked_hits[0]["details"]["Room No"] == "CL-204"
+
+    # Linked synonym-rich search questions point directly via target_record_id
+    sqs = body["search_questions"]
+    linked_qs = [q for q in sqs if q.get("target_record_id") in rec_ids]
+    assert len(linked_qs) >= 5
+    q_blob = " | ".join(q["question_text"].lower() for q in sqs)
+    assert "how much" in q_blob or "deadline" in q_blob
+    assert "where is" in q_blob
+    assert "contact" in q_blob

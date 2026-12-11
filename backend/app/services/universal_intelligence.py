@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import re
+import uuid
 from datetime import datetime
+from itertools import zip_longest
 from typing import Any, Callable
 
 import docx
@@ -23,7 +25,7 @@ _CATEGORY_KEYWORDS: list[tuple[str, list[tuple[str, int]]]] = [
     ("syllabus", [(r"\bsyllabus\b", 5), (r"\bcourse\s*outcomes\b", 4), (r"\b(module|unit)\s*[-–]?\s*[1-5i]\b", 3), (r"\btext\s*books?\b", 2)]),
     ("question_bank", [(r"\bquestion\s*bank\b", 6), (r"\bimportant\s*questions\b", 4), (r"\bmodel\s*question\s*paper\b", 4)]),
     ("assignment", [(r"\bassignment\b", 5), (r"\b(submission|due)\s*date\b", 3)]),
-    ("attendance", [(r"\battendance\b", 5), (r"\bclasses\s*(held|attended)\b", 4), (r"\bshortage\b", 3)]),
+    ("attendance", [(r"\battendance\s*(?:sheet|register|report|shortage|percentage|record|log)s?\b", 6), (r"\bclasses\s*(?:held|attended)\b", 4), (r"\bshortage\b", 3), (r"\battendance\b(?!\s+verif)", 3)]),
     ("university_notice", [(r"\bnotice\b", 4), (r"\bhereby\s*informed\b", 4), (r"\boffice\s*of\s*(the\s*)?(registrar|dean|controller)\b", 3)]),
     ("circular", [(r"\bcircular\b", 5), (r"\bref\.?\s*no\b", 3), (r"\ball\s*hods?\b", 3)]),
     ("rules", [(r"\brules\s*(&|and)\s*regulations\b", 5), (r"\bcode\s*of\s*conduct\b", 4), (r"\banti[-\s]?ragging\b", 4), (r"\bordinance\b", 3)]),
@@ -388,6 +390,201 @@ def _detect_student_record_category(filename: str, title: str, headers: list[str
     return doc_category or "general"
 
 
+_HEADER_CONT_HINTS = {
+    "code", "no", "no.", "number", "name", "id", "date", "time", "status",
+    "venue", "amount", "credits", "credit", "location", "room", "email",
+    "phone", "marks", "mark", "total", "sgpa", "cgpa", "result", "percentage",
+    "hours", "fee", "fees", "details", "type", "grade",
+}
+
+
+def _merge_stacked_headers(rows: list[list[Any]], hdr_idx: int) -> tuple[list[str], int]:
+    """Combine 2-line split table headers (e.g. 'Sub' + 'Code') when the next row is a header continuation."""
+    h1 = [re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[hdr_idx]]
+    if hdr_idx + 2 >= len(rows):
+        return h1, hdr_idx + 1
+    row2 = [re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[hdr_idx + 1]]
+    joined2 = " | ".join(row2)
+    if (
+        not any(row2)
+        or _cell_or_line_has_srn(joined2)
+        or _EMAIL_PAT.search(joined2)
+        or _PHONE_PAT.search(joined2)
+        or _DATE_TOKEN_PAT.search(joined2)
+        or _MONEY_PAT.search(joined2)
+        or re.search(r"\b\d{1,2}:\d{2}\b", joined2)
+    ):
+        return h1, hdr_idx + 1
+    non_empty2 = [c for c in row2 if c]
+    if not non_empty2 or any(len(c) > 24 for c in non_empty2) or all(re.fullmatch(r"[\d.,/:-]+", c) for c in non_empty2):
+        return h1, hdr_idx + 1
+    empty_top_filled_below = sum(1 for a, b in zip_longest(h1, row2, fillvalue="") if not a and b)
+    frag_hits = sum(
+        1 for c in non_empty2 if any(w in _HEADER_CONT_HINTS for w in re.findall(r"[a-z.]+", c.lower()))
+    )
+    if empty_top_filled_below >= 2 or frag_hits >= 2:
+        merged = [
+            re.sub(r"\s+", " ", f"{a} {b}".strip()) if (a or b) else ""
+            for a, b in zip_longest(h1, row2, fillvalue="")
+        ]
+        return merged, hdr_idx + 2
+    return h1, hdr_idx + 1
+
+
+def _is_key_value_two_col_table(rows: list[list[Any]], cmap: dict[str, int]) -> bool:
+    """Detect 1-row or multi-row 2-column Attribute | Value summary tables (e.g., notice/hostel/fee key-value boxes)."""
+    if not rows or "srn" in cmap:
+        return False
+    # Do not steal multi-row domain directory/schedule tables already identified by >=2 structured columns
+    if len(rows) >= 2 and len(cmap) >= 2:
+        return False
+    widths = [sum(1 for c in r if str(c or "").strip()) for r in rows[:12]]
+    if not widths or max(widths) > 2 or sum(1 for w in widths if w == 2) < 1:
+        return False
+    left_lens = [len(str(r[0] or "").strip()) for r in rows[:12] if len(r) >= 2 and str(r[0] or "").strip()]
+    if not left_lens or max(left_lens) > 55:
+        return False
+    joined = " | ".join(str(c or "") for r in rows[:12] for c in r)
+    if _cell_or_line_has_srn(joined):
+        return False
+    return True
+
+
+_PROSE_SIGNAL_RE = re.compile(
+    r"\b(deadline|last\s*date|due\s*(?:date|by|on)|submission|submit|fees?|fine|deposit|refund|scholarship|"
+    r"mandatory|must\b|required|allowed|prohibited|not\s+allowed|eligib\w+|minimum|attendance|venue|"
+    r"auditorium|hall|room|block|cabin|timings?|reporting\s*time|commenc\w+|schedule|exam\w*|contact|"
+    r"helpline|bring|carry|dress\s*code|portal|register|registration|hostel|mess|bus|library)\b"
+    r"|₹|rs\.?|inr|\+91\b|@",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_prose_and_relationship_facts(
+    *,
+    doc_category: str,
+    title: str,
+    scope: dict[str, Any],
+    chunks: list[dict[str, Any]],
+    dept_default: str | None,
+    sem_default: int | None,
+    sec_default: str | None,
+    acad_year: str | None,
+    existing_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract structured facts from colon key-value lines, bullets, deadlines, fees, and rule sentences."""
+    facts: list[dict[str, Any]] = []
+    seen_summary: set[str] = {
+        re.sub(r"\s+", " ", str(r.get("summary_text") or "").lower()).strip() for r in existing_records
+    }
+    rec_type = (
+        "exam_document"
+        if doc_category in ("exam_document", "exam_timetable")
+        else normalize_category_slug(doc_category if doc_category != "unclassified" else title)
+    )
+    if rec_type == "unclassified":
+        rec_type = "general"
+
+    # 1. Explicit Key-Value relationships extracted from headings/prose (e.g., "Last Date: 2026-12-20")
+    for rel in (scope.get("relationships") or [])[:25]:
+        k = str(rel.get("relation") or "").strip()
+        v = str(rel.get("value") or "").strip()
+        if not k or not v:
+            continue
+        summary = f"{k}: {v}"
+        sig = re.sub(r"\s+", " ", summary.lower()).strip()
+        if sig in seen_summary or any(sig in prev for prev in seen_summary if len(prev) > len(sig)):
+            continue
+        seen_summary.add(sig)
+        ev_date = _parse_iso_date(v)
+        facts.append({
+            "id": str(uuid.uuid4()),
+            "record_type": rec_type,
+            "title": f"{k}: {v}"[:160],
+            "branch": dept_default,
+            "semester": sem_default,
+            "section": sec_default,
+            "event_date": ev_date,
+            "academic_year": acad_year,
+            "details": {"attribute": k, "value": v},
+            "summary_text": summary[:1800],
+            "source_sheet": None,
+            "source_page": None,
+            "source_slide": None,
+            "source_row": None,
+            "confidence": "high",
+            "needs_review": False,
+            "review_note": None,
+        })
+
+    # 2. High-signal bullets & sentences inside non-table chunks
+    for ch in chunks or []:
+        if ch.get("extraction_method") == "table":
+            continue
+        txt = ch.get("chunk_text") or ""
+        if not txt.strip():
+            continue
+        raw_lines: list[str] = []
+        for raw_ln in txt.splitlines():
+            clean_ln = " ".join(raw_ln.split()).strip()
+            if not clean_ln:
+                continue
+            if len(clean_ln) > 360:
+                raw_lines.extend(s.strip() for s in re.split(r"(?<=[.!?])\s+", clean_ln) if len(s.strip()) >= 20)
+            else:
+                raw_lines.append(clean_ln)
+
+        for raw_ln in raw_lines:
+            if len(facts) >= 35:
+                break
+            if raw_ln.lstrip().startswith("#") or raw_ln.lstrip().startswith("|") or (raw_ln.count("|") >= 2 and raw_ln.rstrip().endswith("|")):
+                continue
+            is_bullet = bool(re.match(r"^(?:[•\-\*]|\d+[.)]|\([a-z0-9]\))\s+", raw_ln, flags=re.IGNORECASE))
+            body_ln = re.sub(r"^(?:[•\-\*]|\d+[.)]|\([a-z0-9]\))\s+", "", raw_ln, flags=re.IGNORECASE).strip()
+            if len(body_ln) < 20 or len(body_ln) > 420 or body_ln.startswith("|"):
+                continue
+            if not (is_bullet or _PROSE_SIGNAL_RE.search(body_ln)):
+                continue
+            sig = re.sub(r"\s+", " ", body_ln.lower()).strip()
+            if sig in seen_summary:
+                continue
+            seen_summary.add(sig)
+
+            m_date = _DATE_TOKEN_PAT.search(body_ln)
+            fact_date = _parse_iso_date(m_date.group(0)) if m_date else None
+            short_head = re.split(r"[:.;\-\u2013]", body_ln, maxsplit=1)[0].strip()
+            fact_title = (short_head if 8 <= len(short_head) <= 90 else body_ln[:85]).strip()
+            if len(body_ln) > len(fact_title) + 10 and len(fact_title) >= 85:
+                fact_title = fact_title.rstrip() + "..."
+            facts.append({
+                "id": str(uuid.uuid4()),
+                "record_type": rec_type,
+                "title": fact_title[:160],
+                "branch": dept_default,
+                "semester": sem_default,
+                "section": sec_default,
+                "event_date": fact_date,
+                "academic_year": acad_year,
+                "details": {
+                    "fact": body_ln,
+                    "heading": ch.get("heading") or title,
+                    "extraction_method": ch.get("extraction_method") or "text",
+                },
+                "summary_text": body_ln[:1800],
+                "source_sheet": ch.get("source_sheet"),
+                "source_page": ch.get("source_page"),
+                "source_slide": ch.get("source_slide"),
+                "source_row": ch.get("source_row"),
+                "confidence": "medium" if ch.get("extraction_method") == "ocr" else "high",
+                "needs_review": bool(ch.get("extraction_method") == "ocr" and (ch.get("ocr_confidence") or 100) < 70),
+                "review_note": f"OCR confidence {ch.get('ocr_confidence')}%" if ch.get("extraction_method") == "ocr" else None,
+            })
+        if len(facts) >= 35:
+            break
+
+    return facts
+
+
 def extract_universal_structured_payloads(
     doc_category: str,
     title: str,
@@ -399,7 +596,7 @@ def extract_universal_structured_payloads(
     canonicalize_branch_fn: Callable[[str | None], str],
     canonicalize_section_fn: Callable[[str | None, str | None], str],
 ) -> dict[str, Any]:
-    """Extract specialized Proctor, Faculty, Exam Document, Private SRN Student Records, and General Records."""
+    """Extract specialized Proctor, Faculty, Exam Document, Private SRN Student Records, Key-Value, Prose Facts & General Tables."""
     universal_records: list[dict[str, Any]] = []
     student_records: list[dict[str, Any]] = []
     contains_private_srn_table = False
@@ -412,12 +609,15 @@ def extract_universal_structured_payloads(
 
     for tbl in tables or []:
         rows = tbl.get("rows") or []
-        if len(rows) < 2:
+        if not rows:
             continue
         hdr_idx, cmap = _find_header_and_rows(rows)
-        if not cmap:
+        if len(rows) < 2 and not _is_key_value_two_col_table(rows, cmap):
             continue
-        headers = [re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[hdr_idx]]
+        headers, data_start_idx = _merge_stacked_headers(rows, hdr_idx)
+        # Re-detect SRN/column hints after merging 2-line stacked headers (e.g. "Reg" + "No.")
+        if not cmap and headers:
+            _, cmap = _find_header_and_rows([headers])
         sheet_label = tbl.get("source_sheet") or (f"Page {tbl['source_page']}" if tbl.get("source_page") else None)
 
         # Case 1: Table has SRN column (outside timetable/exam_seating) -> Route per-SRN rows safely into student_records!
@@ -425,7 +625,7 @@ def extract_universal_structured_payloads(
             contains_private_srn_table = True
             srn_col = cmap["srn"]
             rec_cat = _detect_student_record_category(filename, title, headers, doc_category)
-            for r_offset, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
+            for r_offset, row in enumerate(rows[data_start_idx:], start=data_start_idx + 1):
                 if srn_col >= len(row):
                     continue
                 raw_srn_cell = str(row[srn_col] or "")
@@ -528,6 +728,7 @@ def extract_universal_structured_payloads(
                     parts.append(f"Phone: {phone_val}")
 
                 universal_records.append({
+                    "id": str(uuid.uuid4()),
                     "record_type": rec_type,
                     "title": f"{name_val} ({sec_raw})" if sec_raw else name_val,
                     "branch": dept_canon,
@@ -564,6 +765,7 @@ def extract_universal_structured_payloads(
                 iso_d = _parse_iso_date(date_raw)
                 details = {k: v for k, v in {"exam_name": title, "subject": subj_v, "date": iso_d or date_raw, "time": time_v}.items() if v}
                 universal_records.append({
+                    "id": str(uuid.uuid4()),
                     "record_type": "exam_document",
                     "title": f"{subj_v or title} ({iso_d or date_raw or 'Schedule'})",
                     "branch": dept_default,
@@ -581,19 +783,56 @@ def extract_universal_structured_payloads(
                     "review_note": "Verify exam date format" if (date_raw and not iso_d) else None,
                 })
 
+        # Case 3b: 2-Column Attribute | Value Info Box (Hostel Timings, Fee Details, Notice Summaries)
+        elif doc_category not in ("timetable", "exam_seating", "academic_calendar") and _is_key_value_two_col_table(rows, cmap):
+            rec_slug = normalize_category_slug(doc_category if doc_category != "unclassified" else title)
+            kv_skip_hdr = {
+                "attribute", "field", "key", "key detail", "key details", "particular",
+                "particulars", "parameter", "item", "topic", "metric", "detail",
+                "details", "description", "label", "heading", "sl", "sl no", "s.no",
+            }
+            first_c = re.sub(r"\s+", " ", str(rows[0][0] or "")).strip().lower()
+            second_c = re.sub(r"\s+", " ", str(rows[0][1] or "")).strip().lower() if len(rows[0]) > 1 else ""
+            start_i = 1 if (first_c in kv_skip_hdr or second_c in {"details", "detail", "information", "value", "values", "description"}) else 0
+            for r_offset, row in enumerate(rows[start_i:], start=start_i + 1):
+                if len(universal_records) >= 200 or len(row) < 2:
+                    break
+                k_val = re.sub(r"\s+", " ", str(row[0] or "")).strip(" :\t")
+                v_val = re.sub(r"\s+", " ", str(row[1] or "")).strip()
+                if not k_val or not v_val:
+                    continue
+                row_date = _parse_iso_date(v_val)
+                universal_records.append({
+                    "id": str(uuid.uuid4()),
+                    "record_type": rec_slug,
+                    "title": f"{k_val}: {v_val}"[:160],
+                    "branch": dept_default,
+                    "semester": sem_default,
+                    "section": sec_default,
+                    "event_date": row_date,
+                    "academic_year": acad_year,
+                    "details": {"attribute": k_val, "value": v_val},
+                    "summary_text": f"{k_val}: {v_val}"[:1800],
+                    "source_sheet": sheet_label,
+                    "source_page": tbl.get("source_page"),
+                    "source_row": tbl.get("start_row", 0) + r_offset,
+                    "confidence": "high",
+                    "needs_review": False,
+                    "review_note": None,
+                })
+
         # Case 4: Generic Arbitrary Table Row Extractor (works for Bus Routes, Hostel Fees, Scholarships, Clubs, etc.)
         elif doc_category not in ("timetable", "exam_seating", "academic_calendar") and len(rows) >= 2 and len(universal_records) < 200:
-            # Find header row as earliest multi-column row without SRN/pure numbers
             gen_hdr_idx = 0
             for r_i in range(min(5, len(rows))):
                 non_empty_cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[r_i] if str(c or "").strip()]
                 if len(non_empty_cells) >= 2 and not all(re.fullmatch(r"[\d.,/:-]+", x) for x in non_empty_cells):
                     gen_hdr_idx = r_i
                     break
-            raw_hdrs = [re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[gen_hdr_idx]]
+            raw_hdrs, gen_data_start = _merge_stacked_headers(rows, gen_hdr_idx)
             if sum(1 for h in raw_hdrs if h) >= 2:
                 rec_slug = normalize_category_slug(doc_category if doc_category != "unclassified" else title)
-                for r_offset, row in enumerate(rows[gen_hdr_idx + 1:], start=gen_hdr_idx + 2):
+                for r_offset, row in enumerate(rows[gen_data_start:], start=gen_data_start + 1):
                     if len(universal_records) >= 200:
                         break
                     row_kv: dict[str, str] = {}
@@ -611,6 +850,7 @@ def extract_universal_structured_payloads(
                     first_vals = list(row_kv.values())
                     row_title = " — ".join(first_vals[:2])[:160]
                     universal_records.append({
+                        "id": str(uuid.uuid4()),
                         "record_type": rec_slug,
                         "title": row_title,
                         "branch": dept_default,
@@ -628,7 +868,22 @@ def extract_universal_structured_payloads(
                         "review_note": None,
                     })
 
-    # Also build clean fallback/general structured records from chunks when none were table-extracted
+    # Extract prose facts (deadlines, fees, rules, bullets, key-value lines) for non-SRN documents
+    if not contains_private_srn_table and doc_category not in ("timetable", "exam_seating") and chunks:
+        prose_facts = _extract_prose_and_relationship_facts(
+            doc_category=doc_category,
+            title=title,
+            scope=scope,
+            chunks=chunks,
+            dept_default=dept_default,
+            sem_default=sem_default,
+            sec_default=sec_default,
+            acad_year=acad_year,
+            existing_records=universal_records,
+        )
+        universal_records.extend(prose_facts)
+
+    # Also build clean fallback/general structured records from chunks when none were extracted above
     if not universal_records and not student_records and doc_category not in ("timetable", "exam_seating") and chunks:
         seen_titles: set[str] = set()
         for ch in chunks[:15]:
@@ -638,6 +893,7 @@ def extract_universal_structured_payloads(
             seen_titles.add(rec_title)
             rec_type = "exam_document" if doc_category in ("exam_document", "exam_timetable") else (doc_category if doc_category != "unclassified" else "general")
             universal_records.append({
+                "id": str(uuid.uuid4()),
                 "record_type": rec_type,
                 "title": rec_title,
                 "branch": dept_default,
@@ -687,6 +943,89 @@ def extract_universal_structured_payloads(
     }
 
 
+def _synthesize_natural_questions_for_record(
+    rec: dict[str, Any],
+    doc_title: str,
+    r_branch: str | None,
+    r_sem: int | None,
+    r_sec: str | None,
+    add_fn: Callable[..., None],
+) -> None:
+    """Synthesize synonym-rich natural student questions directly linked via target_record_id."""
+    det = rec.get("details") if isinstance(rec.get("details"), dict) else {}
+    rec_id = str(rec.get("id") or "") or None
+    summary = str(rec.get("summary_text") or "")
+    rtitle = str(rec.get("title") or doc_title)
+    ev_date = str(rec.get("event_date") or "")
+    combined = f"{rtitle} {summary} {det}".lower()
+
+    # Clean topic label (preserve times like '02:00 PM'; split only at ': ' label separator)
+    topic = str(det.get("attribute") or rtitle).strip()
+    if ": " in topic:
+        head_part = topic.split(": ", 1)[0].strip()
+        if len(head_part) <= 45:
+            topic = head_part
+    if len(topic) > 52:
+        # Concise phrase cleanly bounded on word edge for natural questions
+        topic = topic[:48].rsplit(" ", 1)[0].strip() or doc_title
+
+    base_kw = f"{doc_title} {rtitle} {summary[:200]} {ev_date}"
+    own_text = f"{rtitle} {summary}".lower()
+
+    # Money / Fee / Scholarship / Fine cues (word-boundary safe so 'university' never matches 'rs')
+    if re.search(r"(?:₹|\b(?:rs\.?|inr|fees?|fines?|deposit|amount|cost|scholarship|tuition|stipend|dues)\b)", combined):
+        add_fn(
+            f"How much is {topic} in {doc_title}?" if len(topic) <= 40 else f"How much is the fee or deposit in {doc_title}?",
+            f"how much cost fee fees amount rupees payment {base_kw}",
+            r_branch, r_sem, r_sec, target_record_id=rec_id,
+        )
+    # Date / Deadline cues (only when THIS record itself holds a date/deadline/time/schedule)
+    if ev_date or re.search(r"\b(last\s*date|deadline|due\s*(?:date|by|on)|submission|commenc\w+|schedule|exam\s*date)\b", own_text) or _DATE_TOKEN_PAT.search(own_text):
+        add_fn(
+            f"When is {topic} in {doc_title}?",
+            f"when date last date deadline due schedule time {base_kw}",
+            r_branch, r_sem, r_sec, target_record_id=rec_id,
+        )
+    # Location / Venue / Office cues
+    if re.search(r"\b(room|hall|block|cabin|venue|auditorium|floor|office|boarding|stop)\b", combined):
+        add_fn(
+            f"Where is {topic} located?" if len(topic) <= 38 else f"Where is the venue in {doc_title}?",
+            f"where location venue room hall block floor office {base_kw}",
+            r_branch, r_sem, r_sec, target_record_id=rec_id,
+        )
+    # Contact cues
+    if re.search(r"(?:\+91\b|@|\b(?:phone|mobile|contact|helpline|email)\b)", combined):
+        add_fn(
+            f"How can I contact {topic}?" if len(topic) <= 40 else f"Who is the contact in {doc_title}?",
+            f"contact phone mobile email helpline number {base_kw}",
+            r_branch, r_sem, r_sec, target_record_id=rec_id,
+        )
+    # Rules / Eligibility cues
+    if re.search(r"\b(mandatory|required|bring|carry|allowed|prohibited|rules?|eligib\w+|dress\s*code)\b", combined):
+        add_fn(
+            f"What are the rules or requirements for {topic}?" if len(topic) <= 38 else f"What are the rules in {doc_title}?",
+            f"rule rules guidelines instructions mandatory required eligibility {base_kw}",
+            r_branch, r_sem, r_sec, target_record_id=rec_id,
+        )
+
+
+def _expand_column_synonyms(col: str) -> str:
+    """Expand unseen student sheet column headers with everyday student search words (no PII)."""
+    low = col.lower()
+    extras: list[str] = []
+    if any(k in low for k in ("sgpa", "cgpa", "gpa", "grade", "mark", "score", "result", "outcome", "total")):
+        extras.append("marks result results score grade sgpa cgpa pass fail percentage")
+    if any(k in low for k in ("fee", "due", "pending", "balance", "amount", "fine", "challan", "paid")):
+        extras.append("fees pending dues balance payment amount money fine")
+    if any(k in low for k in ("att", "present", "absent", "shortage")):
+        extras.append("attendance present absent shortage classes percentage")
+    if any(k in low for k in ("proctor", "mentor", "advisor", "phone", "cabin", "office")):
+        extras.append("proctor mentor contact phone mobile office cabin")
+    if any(k in low for k in ("bus", "route", "stop", "pickup", "transport")):
+        extras.append("bus transport route pickup timing stop")
+    return " ".join(extras)
+
+
 def generate_search_questions(
     doc_category: str,
     title: str,
@@ -706,12 +1045,20 @@ def generate_search_questions(
     sec = scope.get("section")
     acad_year = scope.get("academic_year")
 
-    def _add(q_text: str, keywords: str = "", branch: str | None = dept, semester: int | None = sem, section: str | None = sec, hint_type: str = "structured_record") -> None:
+    def _add(
+        q_text: str,
+        keywords: str = "",
+        branch: str | None = dept,
+        semester: int | None = sem,
+        section: str | None = sec,
+        hint_type: str = "structured_record",
+        target_record_id: str | None = None,
+    ) -> None:
         clean = " ".join(q_text.split()).strip()
         if len(clean) < 5:
             return
         k = clean.lower()
-        if k in seen_q or len(questions) >= 120:
+        if k in seen_q or len(questions) >= 250:
             return
         seen_q.add(k)
         questions.append({
@@ -722,11 +1069,13 @@ def generate_search_questions(
             "semester": semester,
             "section": section,
             "answer_hint_type": hint_type,
+            "target_record_id": target_record_id,
         })
 
-    # 1. Proctor & Faculty Directory questions (strictly from non-empty facts!)
-    for rec in universal_records or []:
+    # 1. Proctor, Faculty, Exam, Key-Value, Prose Fact & Arbitrary Table Questions (linked directly via target_record_id)
+    for rec in (universal_records or [])[:60]:
         det = rec.get("details") or {}
+        rec_id = str(rec.get("id") or "") or None
         r_branch = rec.get("branch") or dept
         r_sem = rec.get("semester") or sem
         r_sec = rec.get("section") or sec
@@ -735,65 +1084,70 @@ def generate_search_questions(
             assigned = det.get("assigned_sections") or r_sec or ""
             office = det.get("office_location")
             contact = " ".join(x for x in (det.get("email"), det.get("phone")) if x)
-            _add("Who is my proctor?", f"proctor mentor {pname} {assigned}", r_branch, r_sem, r_sec)
+            _add("Who is my proctor?", f"proctor mentor {pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if assigned:
-                _add(f"Who is the proctor for {assigned}?", f"proctor {pname} {assigned}", r_branch, r_sem, r_sec)
-                _add(f"Show me {assigned} proctor details", f"{pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec)
+                _add(f"Who is the proctor for {assigned}?", f"proctor {pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add(f"Show me {assigned} proctor details", f"{pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if pname:
-                _add("Tell me my proctor's name", f"{pname} {assigned}", r_branch, r_sem, r_sec)
-                _add(f"Show proctor details for {pname}", f"proctor {pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec)
+                _add("Tell me my proctor's name", f"{pname} {assigned}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                _add(f"Show proctor details for {pname}", f"proctor {pname} {assigned} {contact} {office or ''}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if contact:
-                _add("How can I contact my proctor?", f"proctor contact phone email {pname} {contact}", r_branch, r_sem, r_sec)
+                _add("How can I contact my proctor?", f"proctor contact phone email {pname} {contact}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if r_branch or det.get("department"):
-                _add("What is my proctor's department?", f"{pname} {r_branch or det.get('department')}", r_branch, r_sem, r_sec)
+                _add("What is my proctor's department?", f"{pname} {r_branch or det.get('department')}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if office:
-                _add("Where is my proctor's office?", f"proctor office cabin room {pname} {office}", r_branch, r_sem, r_sec)
+                _add("Where is my proctor's office?", f"proctor office cabin room {pname} {office}", r_branch, r_sem, r_sec, target_record_id=rec_id)
         elif rec.get("record_type") == "faculty_directory":
             fname = det.get("faculty_name") or rec.get("title") or ""
             subj = det.get("subjects") or ""
             office = det.get("office_location") or ""
             contact = " ".join(x for x in (det.get("email"), det.get("phone")) if x)
             if fname:
-                _add(f"Show faculty details for {fname}", f"{fname} {subj} {office} {contact}", r_branch, r_sem, r_sec)
+                _add(f"Show faculty details for {fname}", f"{fname} {subj} {office} {contact}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if subj:
-                _add(f"Who teaches {subj}?", f"faculty {fname} {subj}", r_branch, r_sem, r_sec)
+                _add(f"Who teaches {subj}?", f"faculty {fname} {subj}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if office and fname:
-                _add(f"Where is {fname}'s office?", f"cabin office room {fname} {office}", r_branch, r_sem, r_sec)
+                _add(f"Where is {fname}'s office?", f"cabin office room {fname} {office}", r_branch, r_sem, r_sec, target_record_id=rec_id)
         elif rec.get("record_type") == "exam_document":
             subj = det.get("subject") or rec.get("title") or ""
             dt = det.get("date") or rec.get("event_date") or ""
-            _add(f"What are the exam instructions and dates for {subj}?", f"exam {title} {subj} {dt}", r_branch, r_sem, r_sec)
+            _add(f"What are the exam instructions and dates for {subj}?", f"exam {title} {subj} {dt}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             if dt:
-                _add(f"When is the {subj} examination?", f"exam date {subj} {dt}", r_branch, r_sem, r_sec)
+                _add(f"When is the {subj} examination?", f"exam date {subj} {dt}", r_branch, r_sem, r_sec, target_record_id=rec_id)
         else:
             rtitle = rec.get("title") or title
-            det_keys = [str(k) for k in det.keys() if k not in ("extraction_method", "entities")] if isinstance(det, dict) else []
+            det_keys = [str(k) for k in det.keys() if k not in ("extraction_method", "entities", "attribute", "value", "fact", "heading")] if isinstance(det, dict) else []
             det_vals = [str(v) for k, v in det.items() if k not in ("extraction_method", "entities") and v] if isinstance(det, dict) else []
             kw_extra = " ".join(det_vals[:6])
-            if det_keys:
-                _add(f"What is {rtitle} in {title}?", f"{title} {rtitle} {' '.join(det_keys)} {kw_extra}", r_branch, r_sem, r_sec)
-                if len(questions) < 25 and len(det_keys) >= 2:
-                    _add(f"Show {', '.join(det_keys[:3])} for {rtitle}", f"{title} {rtitle} {kw_extra}", r_branch, r_sem, r_sec)
+            attr_name = det.get("attribute") if isinstance(det, dict) else None
+            if attr_name:
+                _add(f"What is {attr_name} in {title}?", f"{title} {attr_name} {det.get('value', '')}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+            elif det_keys:
+                _add(f"What is {rtitle} in {title}?", f"{title} {rtitle} {' '.join(det_keys)} {kw_extra}", r_branch, r_sem, r_sec, target_record_id=rec_id)
+                if len(questions) < 60 and len(det_keys) >= 2:
+                    _add(f"Show {', '.join(det_keys[:3])} for {rtitle}", f"{title} {rtitle} {kw_extra}", r_branch, r_sem, r_sec, target_record_id=rec_id)
             else:
-                _add(f"What does {rtitle} say?", f"{title} {rtitle} {rec.get('summary_text', '')[:150]}", r_branch, r_sem, r_sec, hint_type="chunk")
+                _add(f"What does {rtitle} say?", f"{title} {rtitle} {rec.get('summary_text', '')[:180]}", r_branch, r_sem, r_sec, hint_type="structured_record", target_record_id=rec_id)
+            _synthesize_natural_questions_for_record(rec, title, r_branch, r_sem, r_sec, _add)
 
-    # 2. Timetable questions (grouped by section & subjects, NOT per-row bloat)
+    # 2. Timetable questions (balanced across all sections & subjects)
     if doc_category == "timetable" and timetable_entries:
         sections_seen = sorted({(e.get("branch"), e.get("semester"), e.get("section")) for e in timetable_entries if e.get("section")})
-        for b, s_num, sec_code in sections_seen[:25]:
+        for b, s_num, sec_code in sections_seen[:35]:
             _add(f"What is my timetable for {sec_code}?", f"timetable schedule next class {b} sem {s_num} {sec_code}", b, s_num, sec_code)
+            _add(f"What classes does {sec_code} have today and tomorrow?", f"timetable classes schedule today tomorrow {sec_code}", b, s_num, sec_code)
         subjs_seen = sorted({(e.get("subject_name"), e.get("subject_code") or "", bool(e.get("classroom")), bool(e.get("faculty"))) for e in timetable_entries if e.get("subject_name")})
-        for sname, scode, has_room, has_fac in subjs_seen[:20]:
+        for sname, scode, has_room, has_fac in subjs_seen[:35]:
             _add(f"When do I have {sname} class?", f"timetable {sname} {scode}", dept, sem, sec)
             if has_room:
                 _add(f"Which classroom is {sname} in?", f"classroom room {sname} {scode}", dept, sem, sec)
             if has_fac:
-                _add(f"Who teaches {sname}?", f"faculty {sname} {scode}", dept, sem, sec)
+                _add(f"Who teaches {sname}?", f"faculty teacher {sname} {scode}", dept, sem, sec)
 
     # 3. Exam Seating questions (exam/subject level — NOT 1722 per-SRN rows!)
     if doc_category == "exam_seating" and exam_seating_entries:
         combos = sorted({(e.get("exam_name") or title, e.get("subject_name") or "", e.get("subject_code") or "", e.get("exam_date") or "") for e in exam_seating_entries})
-        for ex_name, sub_name, sub_code, ex_date in combos[:15]:
+        for ex_name, sub_name, sub_code, ex_date in combos[:20]:
             kw = f"exam seating room seat {ex_name} {sub_name} {sub_code} {ex_date}"
             _add(f"Where is my {ex_name} exam seating?", kw, dept, sem, sec)
             if sub_name:
@@ -803,18 +1157,18 @@ def generate_search_questions(
 
     # 4. Academic Calendar questions
     if calendar_entries:
-        for ev in calendar_entries[:25]:
+        for ev in calendar_entries[:35]:
             ev_t = ev.get("event_title") or ""
             ev_d = ev.get("start_date") or ""
             if ev_t:
-                _add(f"When is {ev_t}?", f"academic calendar holiday event {ev_t} {ev_d}", dept, sem, sec)
+                _add(f"When is {ev_t}?", f"academic calendar holiday event date {ev_t} {ev_d}", dept, sem, sec)
 
-    # 5. Private Student Records cues (CATEGORY + ACTUAL COLUMN HEADER cues — zero SRNs or personal values exposed!)
+    # 5. Private Student Records cues (CATEGORY + ACTUAL COLUMN HEADER cues + synonyms — zero SRNs or personal values exposed!)
     if student_records:
         cats = sorted({r["record_category"] for r in student_records if r.get("record_category")})
         col_headers: list[str] = []
         seen_cols: set[str] = set()
-        skip_hdrs = {"sl", "sl.", "s.no", "sno", "sr no", "sr. no.", "student name", "name"}
+        skip_hdrs = {"sl", "sl.", "sl. no.", "s.no", "sno", "sr no", "sr. no.", "student name", "name"}
         for sr_row in student_records[:5]:
             d = sr_row.get("data") or {}
             if isinstance(d, dict):
@@ -823,7 +1177,7 @@ def generate_search_questions(
                     if kc and kc.lower() not in skip_hdrs and not kc.lower().startswith("column_") and kc.lower() not in seen_cols:
                         seen_cols.add(kc.lower())
                         col_headers.append(kc)
-        col_kw = " ".join(col_headers[:12])
+        col_kw = " ".join(col_headers[:16])
         for c in cats:
             if c == "fees":
                 _add("What is my pending college fee?", f"pending fees balance due tuition payment {title} {col_kw}", dept, sem, sec, hint_type="student_record")
@@ -833,17 +1187,20 @@ def generate_search_questions(
                 _add("What are my semester marks or results?", f"marks cie see ia results sgpa cgpa pass fail score grade {title} {col_kw}", dept, sem, sec, hint_type="student_record")
             else:
                 _add(f"Show my personal {c} details in {title}", f"{c} {title} {col_kw}", dept, sem, sec, hint_type="student_record")
-        for col in col_headers[:8]:
-            _add(f"What is my {col} in {title}?", f"{title} {' '.join(cats)} {col} {col_kw}", dept, sem, sec, hint_type="student_record")
+        for col in col_headers[:15]:
+            syn = _expand_column_synonyms(col)
+            _add(f"What is my {col} in {title}?", f"{title} {' '.join(cats)} {col} {syn} {col_kw}", dept, sem, sec, hint_type="student_record")
+            if syn:
+                _add(f"Check my {col}", f"{title} {col} {syn}", dept, sem, sec, hint_type="student_record")
 
     # 6. Key-Value relationships & General headings cues (works for any unseen notice/circular/handbook)
-    for rel in (scope.get("relationships") or [])[:12]:
+    for rel in (scope.get("relationships") or [])[:20]:
         rk = rel.get("relation") or ""
         rv = rel.get("value") or ""
         if rk and rv:
             _add(f"What is the {rk} in {title}?", f"{title} {rk} {rv}", dept, sem, sec, hint_type="structured_record")
 
-    for h in (scope.get("headings") or [])[:10]:
+    for h in (scope.get("headings") or [])[:15]:
         _add(f"Tell me about {h} in {title}", f"{title} {h} {doc_category}", dept, sem, sec, hint_type="chunk")
 
     _add(f"Show details from {title}", f"{title} {doc_category} {dept or ''} {acad_year or ''}", dept, sem, sec, hint_type="chunk")

@@ -164,11 +164,28 @@ def _maybe_auto_enrich_universal_document(
         # Merge deduplicated AI-generated student search questions with deterministic fact-based questions
         merged_questions = list(base_questions)
         seen_q = {str(q.get("question_text") or "").strip().lower() for q in merged_questions}
+        rec_token_index: list[tuple[str, set[str]]] = []
+        for rec in merged_records:
+            rid = str(rec.get("id") or "")
+            if not rid:
+                continue
+            r_toks = set(re.findall(r"[a-z0-9]{3,}", f"{rec.get('title') or ''} {rec.get('summary_text') or ''}".lower()))
+            if r_toks:
+                rec_token_index.append((rid, r_toks))
+
         for q_text in getattr(analyzed, "generated_search_questions", []) or []:
             clean_q = " ".join(str(q_text or "").split()).strip()
             if len(clean_q) < 6 or clean_q.lower() in seen_q:
                 continue
             seen_q.add(clean_q.lower())
+            q_toks = {t for t in re.findall(r"[a-z0-9]{3,}", clean_q.lower()) if t not in {"what", "when", "where", "which", "how", "the", "for", "and"}}
+            best_rid: str | None = None
+            best_ov = 0
+            for rid, r_toks in rec_token_index:
+                ov = len(q_toks & r_toks)
+                if ov > best_ov:
+                    best_ov = ov
+                    best_rid = rid
             merged_questions.append({
                 "question_text": clean_q[:300],
                 "keywords_text": f"{title} {eff_cat.replace('_', ' ')} {clean_q}"[:450],
@@ -177,6 +194,7 @@ def _maybe_auto_enrich_universal_document(
                 "semester": scope.get("semester"),
                 "section": scope.get("section"),
                 "answer_hint_type": "ai_generated_search",
+                "target_record_id": best_rid if best_ov >= 1 else None,
             })
 
         repo.log_ai_usage(
@@ -253,10 +271,10 @@ def _extract_tables_for_cloud(
             if any(cells):
                 cur_rows.append(cells)
         else:
-            if len(cur_rows) >= 2:
+            if len(cur_rows) >= 2 or (len(cur_rows) == 1 and len(cur_rows[0]) == 2):
                 tables.append({"source_sheet": "Table", "source_page": None, "start_row": 0, "rows": cur_rows})
             cur_rows = []
-    if len(cur_rows) >= 2:
+    if len(cur_rows) >= 2 or (len(cur_rows) == 1 and len(cur_rows[0]) == 2):
         tables.append({"source_sheet": "Table", "source_page": None, "start_row": 0, "rows": cur_rows})
     return tables
 

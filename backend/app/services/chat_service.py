@@ -435,43 +435,15 @@ def _try_private_student_records_fast_path(
     if is_policy_only:
         return None
 
-    wants_fee = any(w in low for w in ("fee", "fees", "dues", "pending", "challan", "receipt", "fine", "tuition", "hostel", "transport", "scholarship"))
-    wants_att = "attendance" in low
-    wants_marks = any(w in low for w in ("marks", "score", "result", "results", "cgpa", "sgpa", "backlog"))
+    matched = _filter_matching_student_records(q_norm, student_rows)
+    if not matched and _is_overview_personal_records_query(q_norm):
+        matched = student_rows
+    if not matched:
+        return None
 
-    skip_toks = {
-        "what", "when", "where", "which", "whom", "show", "tell", "give", "have",
-        "does", "about", "status", "details", "student", "record", "records", "check",
-        "please", "sheet", "list", "from", "with", "this", "that", "your", "today",
+    q_focus_toks = {
+        t for t in re.findall(r"[a-z0-9]{2,}", q_norm.lower()) if t not in _GENERIC_QUERY_STOPWORDS
     }
-    q_tokens = [t for t in re.findall(r"[a-z0-9]{3,}", low) if t not in skip_toks]
-
-    def _row_search_blob(row: dict[str, Any]) -> str:
-        d = row.get("data") or row.get("details") or {}
-        d_keys = " ".join(str(k) for k in d.keys()) if isinstance(d, dict) else ""
-        return f"{row.get('record_category') or ''} {row.get('title') or ''} {row.get('document_title') or ''} {d_keys}".lower()
-
-    dynamic_matched = [
-        r
-        for r in student_rows
-        if any(re.search(rf"\b{re.escape(tok)}\b", _row_search_blob(r)) for tok in q_tokens)
-    ]
-
-    if not (wants_fee or wants_att or wants_marks or dynamic_matched):
-        return None
-
-    matched = _filter_matching_student_records(q_norm, student_rows) or (
-        dynamic_matched if not (wants_fee or wants_att or wants_marks) else []
-    )
-    if not matched:
-        if wants_fee or wants_att or wants_marks:
-            # Explicit fee/attendance/marks ask: only use strict filtered matches, never fall back to unrelated records
-            matched = _filter_matching_student_records(q_norm, student_rows)
-        elif _is_overview_personal_records_query(q_norm):
-            matched = student_rows
-    if not matched:
-        return None
-
     lines = [f"Verified personal record(s) for **{profile['full_name']}** (`{profile['srn']}`):"]
     refs: list[SourceReference] = []
     seen_doc: set[str] = set()
@@ -487,15 +459,32 @@ def _try_private_student_records_fast_path(
         if r.get("as_of_date"):
             parts.append(f"**As of:** {r['as_of_date']}")
         details = r.get("data") or r.get("details") or {}
+        extra_pairs: list[tuple[str, str, int]] = []
         if isinstance(details, dict):
-            extra_items = [
-                f"{k.replace('_', ' ').title()}: {v}"
-                for k, v in details.items()
-                if v not in (None, "", "None") and k.lower() not in {"srn", "usn"}
-            ]
-            if extra_items:
-                parts.append(" | ".join(extra_items[:8]))
-        lines.append(f"- **{cat}** — " + (" · ".join(parts) if parts else "Record on file"))
+            for k, v in details.items():
+                if v in (None, "", "None") or k.lower() in {"srn", "usn"}:
+                    continue
+                k_clean = k.replace("_", " ").strip()
+                k_disp = k_clean.upper() if len(k_clean) <= 5 and k_clean.isalpha() else k_clean.title()
+                v_str = str(v).strip()
+                kv_low = f"{k_clean} {v_str}".lower()
+                # Prioritize asked fields (e.g. SGPA, 25CS304, Result) right at the top
+                priority = 1 if any(qt in kv_low for qt in q_focus_toks) else 0
+                extra_pairs.append((k_disp, v_str, priority))
+        extra_pairs.sort(key=lambda item: item[2], reverse=True)
+        formatted_fields = [
+            f"**{k_d}:** {v_s}" if pri else f"{k_d}: {v_s}"
+            for k_d, v_s, pri in extra_pairs[:30]
+        ]
+
+        header_line = f"- **{cat}** — " + (" · ".join(parts) if parts else "Record on file")
+        if len(formatted_fields) >= 5:
+            lines.append(header_line)
+            lines.append("  " + " | ".join(formatted_fields))
+        else:
+            if formatted_fields:
+                header_line += " · " + " | ".join(formatted_fields)
+            lines.append(header_line)
         did = str(r.get("document_id") or "")
         if did and did not in seen_doc:
             seen_doc.add(did)
@@ -683,16 +672,81 @@ def _try_universal_structured_fast_path(
             lines.append(f"- **{dt}** [{ev_type}] — {r.get('title')}")
         return "\n".join(lines), "university_records", cal_refs
 
+    # D. Deterministic Lookup for Key-Value Notice Boxes & Extracted Bullet/Deadline Rules (0 AI tokens)
+    is_open_ended = any(
+        p in q_low
+        for p in ("summarize", "summary", "explain", "compare", "difference", "why ", "how do i", "overview", "describe")
+    )
+    if not is_open_ended and not universal_ctx.get("conflicts"):
+        other_recs = [
+            r
+            for r in records
+            if r.get("record_type") not in ("proctor_directory", "faculty_directory", "faculty_info", "academic_calendar")
+            and str(r.get("doc_category") or r.get("record_type") or "") not in ("syllabus", "subject_notes", "question_bank")
+            and isinstance(r.get("details"), dict)
+            and (r["details"].get("attribute") or r["details"].get("fact"))
+        ]
+        if other_recs:
+            search_hits = universal_ctx.get("search_hits") or []
+            linked_ids = {str(h.get("target_record_id")) for h in search_hits if h.get("target_record_id")}
+            hit_docs = {str(h.get("document_id")) for h in search_hits if h.get("document_id")}
+            q_tokens = [
+                t
+                for t in re.findall(r"[a-z0-9]{3,}", q_low)
+                if t not in _GENERIC_QUERY_STOPWORDS
+            ]
+            scored_other: list[tuple[float, dict[str, Any]]] = []
+            for r in other_recs:
+                rid = str(r.get("id") or "")
+                did = str(r.get("document_id") or "")
+                det = r.get("details") if isinstance(r.get("details"), dict) else {}
+                hay = f"{r.get('title') or ''} {r.get('summary_text') or ''} {r.get('document_title') or ''} {det}".lower()
+                tok_hits = sum(1.0 for t in q_tokens if t in hay)
+                score = (3.0 if (rid and rid in linked_ids) else 0.0) + (0.8 if (did and did in hit_docs and tok_hits > 0) else 0.0) + tok_hits
+                if score >= 1.0 or (rid and rid in linked_ids):
+                    scored_other.append((score, r))
+            if scored_other:
+                scored_other.sort(key=lambda x: x[0], reverse=True)
+                top_score = scored_other[0][0]
+                best_recs = [r for sc, r in scored_other if sc >= max(1.0, top_score - 1.5)][:5]
+                lines = [f"Here is the verified information from published university records ({profile['branch']} · Sem {profile['semester']}):"]
+                refs_other: list[SourceReference] = []
+                seen_other: set[str] = set()
+                for r in best_recs:
+                    det = r.get("details") if isinstance(r.get("details"), dict) else {}
+                    summary_v = str(r.get("summary_text") or "").strip()
+                    title_v = str(r.get("title") or "Record").strip()
+                    date_note = f" *(Date: {r['event_date']})*" if r.get("event_date") else ""
+                    if det.get("attribute") and det.get("value"):
+                        lines.append(f"- **{det['attribute']}:** {det['value']}{date_note}")
+                    elif det.get("fact"):
+                        lines.append(f"- {det['fact']}{date_note}")
+                    elif summary_v and summary_v.lower() != title_v.lower():
+                        lines.append(f"- **{title_v}**{date_note} — {summary_v}")
+                    else:
+                        lines.append(f"- **{title_v}**{date_note}")
+                    did = str(r.get("document_id") or "")
+                    if did and did not in seen_other:
+                        seen_other.add(did)
+                        refs_other.append(_ref_from_rec(r, r.get("document_title") or "University Document", str(r.get("doc_category") or "general")))
+                return "\n".join(lines), "university_records", refs_other
+
     return None
 
 
-_PERSONAL_TOPIC_STOPWORDS = {
+_GENERIC_QUERY_STOPWORDS = {
     "what", "when", "where", "which", "whom", "whose", "will", "with", "from", "have",
     "this", "that", "they", "them", "your", "mine", "show", "tell", "give", "find",
     "check", "look", "know", "about", "today", "tomorrow", "yesterday", "please",
     "help", "need", "want", "details", "detail", "info", "information", "record",
     "records", "status", "student", "university", "college", "snpsu", "saptha",
     "hey", "sem", "semester", "current", "latest", "here", "much", "many",
+}
+
+_PERSONAL_TOPIC_STOPWORDS = _GENERIC_QUERY_STOPWORDS | {
+    "number", "contact", "phone", "mobile", "email", "coordinator", "event",
+    "notice", "circular", "workshop", "session", "date", "time", "venue",
+    "location", "room", "name", "office", "cabin",
 }
 
 _PERSONAL_TOPIC_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -952,9 +1006,19 @@ def answer_question(
             "library",
             "fine",
             "bus pass",
+            "bus",
+            "route",
             "bonafide",
             "id card",
             "certificate",
+            "deadline",
+            "last date",
+            "due date",
+            "rule",
+            "rules",
+            "guidelines",
+            "caution",
+            "deposit",
         )
     )
     tt_relevant = bool(tt_rows) and any(

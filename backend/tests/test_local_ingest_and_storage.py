@@ -819,3 +819,151 @@ def test_future_unseen_student_docs_isolation_no_wrong_fallback_and_zero_pii_enr
     assert r_lib.json()["source_type"] == "unavailable"
     assert "Suresh Hegde" not in r_lib.json()["answer"]
     assert "8.75" not in r_lib.json()["answer"]
+
+
+
+def test_v070_wide_personal_sheet_all_columns_2stage_linked_search_and_scoped_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify v0.7.0: full >8 columns in personal records, 0-token key-value/rule answers, and trimmed Gemini prompts."""
+    from fastapi.testclient import TestClient
+    from test_saptha_ai import FakeAIEngine, InMemoryRepo
+    from app.config import Settings
+    from app.main import create_app
+    from app.services.ai_engine import GeminiAIEngine
+    from app.services.chat_service import clear_qa_cache
+
+    clear_qa_cache()
+    settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
+    repo = InMemoryRepo(srn_regex=settings.srn_regex)
+    ai = FakeAIEngine()
+    app = create_app(custom_repo=repo, custom_ai_engine=ai)
+
+    tokens = {
+        "student": {"uid": "fb_stu_70", "email": "s70@gmail.com", "email_verified": True},
+        "admin": {"uid": "fb_adm_70", "email": "bhimanna2006@gmail.com", "email_verified": True},
+    }
+    monkeypatch.setattr("app.security.auth.verify_firebase_id_token", lambda tok, _s: tokens[tok])
+    client = TestClient(app)
+    admin_h = {"Authorization": "Bearer admin"}
+    stu_h = {"Authorization": "Bearer student"}
+
+    assert (
+        client.put(
+            "/api/student/profile",
+            headers=stu_h,
+            json={"full_name": "Kiran", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+        ).status_code
+        == 200
+    )
+
+    # 1. Wide 12-column marks sheet (more than old 8-column cutoff)
+    wide_csv = (
+        "SRN,Student Name,25CS301,25CS302,25CS303,25CS304,25CS305,25CS306,25CS307,Total,SGPA,Outcome\n"
+        "25SUUBECS0210,Kiran,81,84,79,88,90,92,95,609,8.95,CLEAR\n"
+    ).encode("utf-8")
+    r_res = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "Sem 3 Detailed Grade Sheet"},
+        files={"file": ("grades.csv", wide_csv, "text/csv")},
+    )
+    assert r_res.status_code == 200
+    res_doc_id = r_res.json()["document"]["id"]
+    assert client.post(f"/api/admin/documents/{res_doc_id}/publish", headers=admin_h).status_code == 200
+
+    # Asking about 10th/11th columns (25CS307, SGPA) must NOT truncate after column 8!
+    ask_res = client.post("/api/student/ask", headers=stu_h, json={"question": "What is my SGPA and 25CS307 mark?"})
+    assert ask_res.status_code == 200
+    ans_txt = ask_res.json()["answer"]
+    assert ask_res.json()["used_ai"] is False
+    assert "95" in ans_txt
+    assert "8.95" in ans_txt
+    assert "81" in ans_txt
+    assert "609" in ans_txt
+    # Asked field emphasized before trailing subjects
+    assert "**SGPA:** 8.95" in ans_txt or "**Sgpa:** 8.95" in ans_txt
+
+    # 2. Notice with Key-Value table + bullet deadlines/rules (0-token factual lookup + trimmed Gemini explain)
+    import io
+    from docx import Document
+
+    doc = Document()
+    doc.add_heading("SNPSU Hostel Guidelines", level=1)
+    doc.add_paragraph("Hostel Registration Deadline: 2026-12-24")
+    doc.add_paragraph("- Caution Deposit of ₹5,000 is mandatory at check-in.")
+    doc.add_paragraph("- Hostel main gate curfew timing is 9:30 PM on all working days.")
+    kv = doc.add_table(rows=2, cols=2)
+    kv.cell(0, 0).text = "Warden Contact"
+    kv.cell(0, 1).text = "+91 9845011223"
+    buf = io.BytesIO()
+    doc.save(buf)
+
+    r_hostel = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "Hostel Rules Circular"},
+        files={
+            "file": (
+                "hostel_rules.docx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert r_hostel.status_code == 200
+    hostel_doc = r_hostel.json()["document"]
+    h_rec_ids = {r["id"] for r in hostel_doc["universal_records"]}
+    assert any(q.get("target_record_id") in h_rec_ids for q in hostel_doc["search_questions"])
+    assert client.post(f"/api/admin/documents/{hostel_doc['id']}/publish", headers=admin_h).status_code == 200
+
+    # Factual lookup answered directly via extracted rules/KV facts with 0 Gemini tokens
+    ai_before = ai.calls
+    q_dep = client.post("/api/student/ask", headers=stu_h, json={"question": "How much is the caution deposit?"})
+    assert q_dep.status_code == 200
+    assert q_dep.json()["used_ai"] is False
+    assert "5,000" in q_dep.json()["answer"]
+
+    q_warden = client.post("/api/student/ask", headers=stu_h, json={"question": "What is the warden contact?"})
+    assert q_warden.status_code == 200
+    assert q_warden.json()["used_ai"] is False
+    assert "9845011223" in q_warden.json()["answer"]
+    assert ai.calls == ai_before
+
+    # 3. Verify real GeminiAIEngine prompt scoping strips irrelevant timetable & seating JSON
+    captured_prompts: list[str] = []
+
+    class _DummyResp:
+        text = "Hostel curfew is 9:30 PM and caution deposit is ₹5,000."
+        usage_metadata = None
+
+    real_ai = GeminiAIEngine(settings)
+    monkeypatch.setattr(
+        real_ai,
+        "_call_with_fallback",
+        lambda primary, secondary, prompt, cfg: (captured_prompts.append(prompt) or _DummyResp(), "gemini-3.5-flash-lite", 15),
+    )
+    real_ai.answer_student_question(
+        question="Explain hostel rules and curfew",
+        student_profile={"full_name": "Kiran", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+        timetable_context={
+            "ist_readable": "Friday, 11 Dec 2026, 08:30 PM IST",
+            "today_day_name": "Friday",
+            "has_timetable": True,
+            "current_class": None,
+            "next_class": None,
+            "next_class_when": None,
+            "today_classes": [{"subject": "Operating Systems"}],
+            "tomorrow_classes": [],
+        },
+        seating_context={"has_seating": True, "today": [], "upcoming": [], "all_entries": [{"room": "B304"}]},
+        universal_context={
+            "records": [{"title": "Caution Deposit", "summary_text": "₹5,000 mandatory"}],
+            "chunks": [{"text": "Curfew 9:30 PM"}],
+            "search_hits": [],
+        },
+    )
+    assert len(captured_prompts) == 1
+    assert "timetable_summary" not in captured_prompts[0]
+    assert "exam_seating_summary" not in captured_prompts[0]
+    assert "Caution Deposit" in captured_prompts[0]
