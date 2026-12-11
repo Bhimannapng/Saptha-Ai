@@ -2383,7 +2383,7 @@ class PostgresRepository:
             return [_serialize_row(r) for r in rows]  # type: ignore[misc]
 
     def get_published_search_catalog(self) -> dict[str, Any]:
-        """Return published document titles and active search question topics for zero-AI domain learning."""
+        """Return published document titles, categories, and per-category search cues for zero-AI domain & boost learning."""
         with self._db.connection() as conn:
             title_rows = conn.execute(
                 """
@@ -2395,10 +2395,10 @@ class PostgresRepository:
             ).fetchall()
             q_rows = conn.execute(
                 """
-                SELECT DISTINCT question_text, keywords_text
+                SELECT DISTINCT doc_category, question_text, keywords_text
                 FROM document_search_index
                 WHERE is_active = TRUE
-                LIMIT 200
+                LIMIT 250
                 """
             ).fetchall()
         titles = [r["title"] for r in title_rows if r.get("title")]
@@ -2407,7 +2407,22 @@ class PostgresRepository:
             f"{r.get('question_text', '')} {r.get('keywords_text', '')}".strip()
             for r in q_rows
         ]
-        return {"titles": titles, "categories": categories, "question_cues": keywords}
+        cat_buckets: dict[str, list[str]] = {}
+        for r in title_rows:
+            cat = str(r.get("doc_category") or "").strip()
+            if cat:
+                cat_buckets.setdefault(cat, []).append(str(r.get("title") or ""))
+        for r in q_rows:
+            cat = str(r.get("doc_category") or "").strip()
+            if cat:
+                cat_buckets.setdefault(cat, []).append(f"{r.get('question_text', '')} {r.get('keywords_text', '')}")
+        category_docs = {c: " ".join(parts).lower() for c, parts in cat_buckets.items()}
+        return {
+            "titles": titles,
+            "categories": categories,
+            "question_cues": keywords,
+            "category_docs": category_docs,
+        }
 
     def _has_pg_trgm(self, conn: Any) -> bool:
         cached = getattr(self, "_pg_trgm_ready", None)

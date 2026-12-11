@@ -107,8 +107,8 @@ def _expand_subject_nicknames(q_norm: str, tt_rows: list[dict[str, Any]]) -> str
     return q_norm
 
 
-def _detect_doc_category_hints(q_norm: str) -> list[str]:
-    """Identify likely university document categories for targeted DB ranking boosts."""
+def _detect_doc_category_hints(q_norm: str, catalog: dict[str, Any] | None = None) -> list[str]:
+    """Identify likely university document categories from baseline signals AND live published catalog topics."""
     low = q_norm.lower()
     hints: list[str] = []
     if any(k in low for k in ("proctor", "mentor", "mentee", "pwm", "advisor")):
@@ -127,6 +127,21 @@ def _detect_doc_category_hints(q_norm: str) -> list[str]:
         hints.extend(["notice", "circular", "rules"])
     if any(k in low for k in ("notes", "question bank", "assignment", "submission", "important questions")):
         hints.extend(["subject_notes", "question_bank", "assignment"])
+
+    # Auto-learn category boosts dynamically from ANY published category/title/search cues in Neon DB
+    cat_docs = (catalog or {}).get("category_docs") or {}
+    if cat_docs:
+        skip_toks = {
+            "what", "when", "where", "which", "whom", "whose", "will", "have", "does",
+            "show", "tell", "give", "about", "today", "tomorrow", "yesterday", "please",
+            "from", "with", "this", "that", "your", "their", "details", "info", "list",
+        }
+        q_tokens = [t for t in re.findall(r"[a-z0-9]{3,}", low) if t not in skip_toks]
+        for cat_slug, text_blob in cat_docs.items():
+            cat_words = f"{cat_slug.replace('_', ' ')} {text_blob}".lower()
+            if any(re.search(rf"\b{re.escape(tok)}\b", cat_words) for tok in q_tokens):
+                hints.append(cat_slug)
+
     return list(dict.fromkeys(hints))
 
 
@@ -412,7 +427,7 @@ def _try_private_student_records_fast_path(
     profile: dict[str, Any],
     student_rows: list[dict[str, Any]],
 ) -> tuple[str, str, list[SourceReference]] | None:
-    """Answer strictly SRN-locked personal fee/attendance/marks queries directly from student_records."""
+    """Answer strictly SRN-locked personal student records (fees, attendance, marks, or ANY new SRN sheet) from student_records."""
     if not student_rows:
         return None
     low = q_norm.lower()
@@ -423,18 +438,40 @@ def _try_private_student_records_fast_path(
     wants_fee = any(w in low for w in ("fee", "fees", "dues", "pending", "challan", "receipt", "fine", "tuition", "hostel", "transport", "scholarship"))
     wants_att = "attendance" in low
     wants_marks = any(w in low for w in ("marks", "score", "result", "results", "cgpa", "sgpa", "backlog"))
-    if not (wants_fee or wants_att or wants_marks):
-        return None
 
-    matched = [
+    skip_toks = {
+        "what", "when", "where", "which", "whom", "show", "tell", "give", "have",
+        "does", "about", "status", "details", "student", "record", "records", "check",
+        "please", "sheet", "list", "from", "with", "this", "that", "your", "today",
+    }
+    q_tokens = [t for t in re.findall(r"[a-z0-9]{3,}", low) if t not in skip_toks]
+
+    def _row_search_blob(row: dict[str, Any]) -> str:
+        d = row.get("data") or row.get("details") or {}
+        d_keys = " ".join(str(k) for k in d.keys()) if isinstance(d, dict) else ""
+        return f"{row.get('record_category') or ''} {row.get('title') or ''} {row.get('document_title') or ''} {d_keys}".lower()
+
+    dynamic_matched = [
         r
         for r in student_rows
-        if (
-            (wants_fee and "fee" in str(r.get("record_category") or "").lower())
-            or (wants_att and "att" in str(r.get("record_category") or "").lower())
-            or (wants_marks and any(k in str(r.get("record_category") or "").lower() for k in ("mark", "result", "grade")))
-        )
+        if any(re.search(rf"\b{re.escape(tok)}\b", _row_search_blob(r)) for tok in q_tokens)
     ]
+
+    if not (wants_fee or wants_att or wants_marks or dynamic_matched):
+        return None
+
+    if wants_fee or wants_att or wants_marks:
+        matched = [
+            r
+            for r in student_rows
+            if (
+                (wants_fee and "fee" in str(r.get("record_category") or "").lower())
+                or (wants_att and "att" in str(r.get("record_category") or "").lower())
+                or (wants_marks and any(k in str(r.get("record_category") or "").lower() for k in ("mark", "result", "grade")))
+            )
+        ] or dynamic_matched
+    else:
+        matched = dynamic_matched
     if not matched:
         matched = student_rows
 
@@ -750,9 +787,9 @@ def answer_question(
             ist_timestamp=tt_snapshot["ist_readable"],
         )
 
-    # Layer 4: Multi-signal Neon search (question index + pg_trgm + FTS + category/scope boost)
+    # Layer 4: Multi-signal Neon search (question index + pg_trgm + FTS + auto-learned category/scope boost)
     search_query = _expand_subject_nicknames(q_norm, tt_rows)
-    doc_category_hints = set(_detect_doc_category_hints(q_norm))
+    doc_category_hints = set(_detect_doc_category_hints(q_norm, catalog=catalog))
     universal_ctx: dict[str, Any] = {"records": [], "chunks": [], "search_hits": [], "sources": [], "conflicts": []}
     if hasattr(repo, "search_universal_context"):
         try:
@@ -770,7 +807,14 @@ def answer_question(
                 semester=int(profile["semester"]),
                 section=profile["section"],
             )
-    if student_private_rows and any(w in q_norm.lower() for w in ("fee", "fees", "dues", "pending", "attendance", "marks", "result", "hostel", "scholarship")):
+    if student_private_rows and (
+        any(w in q_norm.lower() for w in ("fee", "fees", "dues", "pending", "attendance", "marks", "result", "hostel", "scholarship"))
+        or any(
+            tok in f"{r.get('record_category') or ''} {r.get('title') or ''} {r.get('document_title') or ''}".lower()
+            for r in student_private_rows
+            for tok in re.findall(r"[a-z]{4,}", q_norm.lower())
+        )
+    ):
         universal_ctx["student_records"] = student_private_rows
 
     univ_fast = _try_universal_structured_fast_path(q_norm, profile, universal_ctx, settings.app_timezone)

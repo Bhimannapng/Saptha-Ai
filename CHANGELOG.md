@@ -2,6 +2,13 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.6.2] - 2026-12-11
+### Added
+- **Dynamic Auto-Learned Search Routing & Any-Topic SRN Sheet Matching (`db.py`, `chat_service.py`):**
+  - Updated `get_published_search_catalog` to group published titles, generated search questions, and keywords by `doc_category` (`category_docs`).
+  - Upgraded `_detect_doc_category_hints` so newly invented dynamic categories (such as `bus_schedule` or `hostel_rules`) automatically receive Neon search ranking boosts from live published catalog cues without static keyword rules.
+  - Upgraded `_try_private_student_records_fast_path` to dynamically match query tokens against each authenticated student's own `student_records` titles, categories, and JSON column keys — supporting any future per-SRN sheet (e.g., *Bus Pass Status*, *Library Fines*) at `0` AI cost and strict SRN isolation.
+
 ## [0.6.1] - 2026-12-11
 ### Added
 - **Option C1 — Truly Dynamic Universal Engine + Safe Gemini Auto-Enrich (`universal_intelligence.py`, `models.py`, `ai_engine.py`, `admin.py`, `AdminDashboard.tsx`):**

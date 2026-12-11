@@ -828,7 +828,15 @@ class InMemoryRepo:
         titles = [d["title"] for d in self.documents.values() if d.get("status") == "published" and d.get("title")]
         cats = {d.get("doc_category") for d in self.documents.values() if d.get("status") == "published" and d.get("doc_category")}
         cues = [f"{q.get('question_text', '')} {q.get('keywords_text', '')}".strip() for q in self.document_search_index if q.get("is_active")]
-        return {"titles": titles, "categories": cats, "question_cues": cues}
+        cat_buckets: dict[str, list[str]] = {}
+        for d in self.documents.values():
+            if d.get("status") == "published" and d.get("doc_category"):
+                cat_buckets.setdefault(d["doc_category"], []).append(d.get("title", ""))
+        for q in self.document_search_index:
+            if q.get("is_active") and q.get("doc_category"):
+                cat_buckets.setdefault(q["doc_category"], []).append(f"{q.get('question_text', '')} {q.get('keywords_text', '')}")
+        category_docs = {c: " ".join(parts).lower() for c, parts in cat_buckets.items()}
+        return {"titles": titles, "categories": cats, "question_cues": cues, "category_docs": category_docs}
 
     def search_universal_context(
         self,

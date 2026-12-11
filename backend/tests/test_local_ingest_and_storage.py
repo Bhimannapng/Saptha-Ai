@@ -567,7 +567,7 @@ def test_c1_dynamic_category_auto_enrich_arbitrary_table_and_graceful_fallback(m
 
     from app.config import Settings
     from app.main import create_app
-    from app.services.chat_service import clear_qa_cache
+    from app.services.chat_service import _detect_doc_category_hints, clear_qa_cache
     from tests.test_saptha_ai import FakeAIEngine, InMemoryRepo
 
     clear_qa_cache()
@@ -578,17 +578,24 @@ def test_c1_dynamic_category_auto_enrich_arbitrary_table_and_graceful_fallback(m
 
     tokens = {
         "stu": {"uid": "fb_stu", "email": "s@gmail.com", "email_verified": True},
+        "stu_b": {"uid": "fb_stu_b", "email": "sb@gmail.com", "email_verified": True},
         "admin": {"uid": "fb_adm", "email": "bhimanna2006@gmail.com", "email_verified": True},
     }
     monkeypatch.setattr("app.security.auth.verify_firebase_id_token", lambda tok, _s: tokens[tok])
     client = TestClient(app)
     admin_h = {"Authorization": "Bearer admin"}
     stu_h = {"Authorization": "Bearer stu"}
+    stu_b_h = {"Authorization": "Bearer stu_b"}
 
     client.put(
         "/api/student/profile",
         headers=stu_h,
         json={"full_name": "Aarav", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+    )
+    client.put(
+        "/api/student/profile",
+        headers=stu_b_h,
+        json={"full_name": "Diya", "branch": "CSE", "semester": 3, "section": "CSE02", "srn": "25SUUBECS0999"},
     )
 
     # 1. Unseen College Bus Routes CSV -> Gemini auto-invents 'bus_schedule' category slug + search questions while preserving generic table rows!
@@ -613,9 +620,37 @@ def test_c1_dynamic_category_auto_enrich_arbitrary_table_and_graceful_fallback(m
     assert len(bus_doc["search_questions"]) >= 3
 
     client.post(f"/api/admin/documents/{bus_doc['id']}/publish", headers=admin_h)
+    live_cat = repo.get_published_search_catalog()
+    assert "bus_schedule" in _detect_doc_category_hints("What time does the Hebbal bus leave?", catalog=live_cat)
+
     ask_bus = client.post("/api/student/ask", headers=stu_h, json={"question": "What time does the Hebbal bus leave?"})
     assert ask_bus.status_code == 200
     assert ask_bus.json()["source_type"] == "hybrid"
+
+    # 1b. Dynamic unseen SRN personal sheet ("Bus Pass Status 2026") -> auto-matched with 0 AI & isolated per SRN!
+    bus_pass_csv = (
+        b"SRN,Bus Route,Pass Status,Valid Till\n"
+        b"25SUUBECS0210,Route 4,Active,2027-05-30\n"
+    )
+    up_bp = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "Bus Pass Status 2026"},
+        files={"file": ("bus_pass.csv", bus_pass_csv, "text/csv")},
+    )
+    assert up_bp.status_code == 200
+    bp_doc = up_bp.json()["document"]
+    assert len(bp_doc["student_records"]) == 1
+    client.post(f"/api/admin/documents/{bp_doc['id']}/publish", headers=admin_h)
+
+    ask_bp = client.post("/api/student/ask", headers=stu_h, json={"question": "Check my bus pass status"})
+    assert ask_bp.status_code == 200
+    assert ask_bp.json()["used_ai"] is False
+    assert "Active" in ask_bp.json()["answer"]
+    assert "Route 4" in ask_bp.json()["answer"]
+
+    ask_bp_b = client.post("/api/student/ask", headers=stu_b_h, json={"question": "Check my bus pass status"})
+    assert "Route 4" not in ask_bp_b.json()["answer"]
 
     # 2. Gemini outage during upload of unseen general TXT -> falls back gracefully to generic Python extraction (status == review_ready)
     ai.fail_mode = True
