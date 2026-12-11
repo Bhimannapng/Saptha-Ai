@@ -434,3 +434,26 @@ def test_universal_proctor_fees_mismatch_and_search_generation(local_client):
     assert mis_body["detected_category"] == "exam_seating"
     assert mis_body["mismatch_warning"]
     assert mis_body["mismatch_warning"] in mis_body["warnings"]
+
+    # 4. Generic Arbitrary Table Extractor on unseen topic ("College Bus Routes.xlsx" — 0 hardcoded bus rules)
+    wb_bus = Workbook()
+    ws_bus = wb_bus.active
+    ws_bus.title = "Routes"
+    ws_bus.append(["Route No", "Boarding Point", "Pickup Time", "Driver Phone"])
+    ws_bus.append(["Route 4", "Hebbal Ring Road", "7:45 AM", "9845077889"])
+    ws_bus.append(["Route 9", "Yelahanka New Town", "8:00 AM", "9845077990"])
+    bus_buf = io.BytesIO()
+    wb_bus.save(bus_buf)
+    r_bus = client.post(
+        "/local/process",
+        headers=hdrs,
+        data={"doc_category": "auto", "title": "College Bus Routes"},
+        files={"file": ("bus_routes.xlsx", bus_buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_bus.status_code == 200
+    bus_body = r_bus.json()
+    assert len(bus_body["universal_records"]) == 2
+    assert bus_body["universal_records"][0]["details"]["Boarding Point"] == "Hebbal Ring Road"
+    assert bus_body["universal_records"][0]["details"]["Pickup Time"] == "7:45 AM"
+    bus_qs = " | ".join(q["question_text"] for q in bus_body["search_questions"]).lower()
+    assert "hebbal" in bus_qs or "route 4" in bus_qs

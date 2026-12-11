@@ -1,23 +1,6 @@
 export type UserRole = 'student' | 'admin';
 
-export type DocCategory =
-  | 'timetable'
-  | 'exam_seating'
-  | 'exam_timetable'
-  | 'exam_document'
-  | 'proctor_directory'
-  | 'fee_rules'
-  | 'academic_calendar'
-  | 'university_notice'
-  | 'circular'
-  | 'subject_notes'
-  | 'question_bank'
-  | 'assignment'
-  | 'syllabus'
-  | 'attendance'
-  | 'faculty_info'
-  | 'rules'
-  | 'unclassified';
+export type DocCategory = string;
 
 export type DocumentStatus =
   | 'uploaded'

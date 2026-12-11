@@ -2,6 +2,13 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.6.1] - 2026-12-11
+### Added
+- **Option C1 — Truly Dynamic Universal Engine + Safe Gemini Auto-Enrich (`universal_intelligence.py`, `models.py`, `ai_engine.py`, `admin.py`, `AdminDashboard.tsx`):**
+  - Added generic column/row table extractor (`Case 4` in `extract_universal_structured_payloads`) and dynamic relationship/column search-question generation in Python so **any** arbitrary table (e.g., Bus Routes, Hostel Rules, Scholarships, Club Schedules) converts into structured `university_records` and search cues with `0` per-type hardcoding.
+  - Opened `DocCategory` (`models.py`, `types.ts`, `admin.py`) to accept any normalized `snake_case` category slug (e.g., `bus_schedule`, `hostel_rules`, `scholarship_policy`) created dynamically by Gemini Flash-Lite or admin review, displaying them seamlessly in the unified Admin Review dropdown and `Notices & Other Topics` filter chip.
+  - Added `_maybe_auto_enrich_universal_document` (`admin.py`) using compact ~2,400-character previews (`build_compact_ai_preview`) for readable non-PII unseen/general documents during both Cloud upload and Local Processor ingestion, keeping `timetable`, `exam_seating`, and SRN-locked `student_records` 100% isolated from Gemini and falling back gracefully to generic Python extraction if Gemini fails or hits quota.
+
 ## [0.6.0] - 2026-12-11
 ### Added
 - **Unified Admin `Document Management` Workspace (`frontend/src/components/AdminDashboard.tsx`, `api.ts`, `types.ts`, `localProcessor.ts`):** Consolidated separate Timetable / Exam Seating / Universal upload tabs and cards into a single Document Management upload form (Title, optional Description, optional Category auto-detect, optional Scope hints, downloadable `.xlsx` / `.docx` Recommended Templates via `GET /api/admin/template`) paired with a unified Category-Filtered Document Library (`Review`, `Approve`, `Publish Live`, `Replace`, `Archive`, `Reprocess`, `Delete`).

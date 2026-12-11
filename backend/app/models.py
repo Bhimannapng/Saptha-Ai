@@ -9,25 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 
 
 ConfidenceLevel = Literal["high", "medium", "low"]
-DocCategory = Literal[
-    "timetable",
-    "exam_seating",
-    "exam_timetable",
-    "exam_document",
-    "proctor_directory",
-    "academic_calendar",
-    "university_notice",
-    "circular",
-    "fee_rules",
-    "subject_notes",
-    "question_bank",
-    "assignment",
-    "syllabus",
-    "attendance",
-    "faculty_info",
-    "rules",
-    "unclassified",
-]
+DocCategory = str
 DocumentStatus = Literal[
     "uploaded",
     "validating",
@@ -285,9 +267,15 @@ class UniversalRecordExtracted(BaseModel):
 class UniversalDocumentAnalysis(BaseModel):
     """AI classification and structured records extraction result for any university document."""
 
-    detected_category: DocCategory = "unclassified"
+    detected_category: str = "unclassified"
+    title_matches_content: bool = True
+    mismatch_reason: str | None = None
     subject_and_purpose: str
     records: list[UniversalRecordExtracted] = Field(default_factory=list)
+    generated_search_questions: list[str] = Field(
+        default_factory=list,
+        description="6 to 15 natural student search questions strictly answerable from facts present in this document",
+    )
     warnings: list[str] = Field(default_factory=list)
 
 

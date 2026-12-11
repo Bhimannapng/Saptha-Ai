@@ -73,6 +73,10 @@ class GeminiAIEngine:
         self.failure_count: int = 0
         self.last_error_summary: str | None = None
 
+    def is_configured(self) -> bool:
+        """Return whether a Gemini API key is configured on the backend."""
+        return bool(self._settings.gemini_api_key.strip())
+
     def _get_client(self) -> genai.Client:
         """Lazily initialize Gemini API client from environment key with explicit HTTP timeout."""
         if not self._settings.gemini_api_key.strip():
@@ -281,18 +285,24 @@ class GeminiAIEngine:
         title: str,
         text_preview: str,
         hint_category: str | None = None,
+        description: str | None = None,
+        compact: bool = False,
     ) -> AIResult:
-        """Classify university document purpose and extract key structured JSON records."""
+        """Classify university document dynamically (creating custom slugs if unseen), extract structured facts, and generate search questions."""
+        max_chars = 2600 if compact else 20000
         prompt = (
-            "You are analysing a university document for Sapthagiri NPS University.\n"
-            f"Filename: {filename}\nTitle: {title}\n"
+            "You are analysing a Sapthagiri NPS University document.\n"
+            f"Filename: {filename}\n"
+            f"Admin Title: {title}\n"
+            f"Admin Description: {description or 'None'}\n"
             f"Suggested category: {hint_category or 'auto-detect'}\n\n"
             "Rules:\n"
-            "1. Pick the closest detected_category from the schema enum, or 'unclassified' if unsure.\n"
-            "2. Write a concise subject_and_purpose summary.\n"
-            "3. Extract key structured items (notices, holidays, exam schedules, syllabus topics, faculty contacts, assignments, rules) into records.\n"
-            "4. Never invent dates, rooms, or SRNs. Set needs_review=true when ambiguous.\n\n"
-            f"DOCUMENT CONTENT EXCERPT:\n{text_preview[:24000]}"
+            "1. Inspect the actual content first. Treat Title/Description as hints. Set title_matches_content=false and explain mismatch_reason ONLY if Title and actual contents clearly conflict.\n"
+            "2. For detected_category: pick a matching standard category (timetable, exam_timetable, exam_document, academic_calendar, syllabus, question_bank, assignment, attendance, faculty_info, proctor_directory, fee_rules, university_notice, circular, rules, subject_notes) OR invent a concise 1-3 word snake_case slug (e.g. bus_schedule, hostel_rules, scholarship_policy, placement_drive, library_rules) when it is a new university topic. Avoid 'unclassified' whenever readable.\n"
+            "3. Write a crisp 1-2 sentence subject_and_purpose summary.\n"
+            "4. Extract concise structured records into records (preserve exact dates, rooms, timings, amounts, contacts, rules; NEVER invent missing values; set needs_review=true if ambiguous).\n"
+            "5. Generate 6 to 15 natural student search questions in generated_search_questions that students would type to find facts in this document (e.g. 'What time does the Hebbal bus leave?', 'What are the hostel curfew timings?'). Base questions strictly on facts present in the excerpt.\n\n"
+            f"DOCUMENT CONTENT:\n{(text_preview or '')[:max_chars]}"
         )
         config = types.GenerateContentConfig(
             temperature=0.0,

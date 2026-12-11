@@ -82,8 +82,8 @@ const DOC_FILTER_CHIPS: Array<{ id: string; label: string; categories: DocCatego
   { id: 'fees', label: 'Fees & Finance', categories: ['fee_rules'] },
   {
     id: 'general',
-    label: 'Notices & Academics',
-    categories: ['university_notice', 'circular', 'syllabus', 'subject_notes', 'question_bank', 'assignment', 'attendance', 'rules', 'unclassified'],
+    label: 'Notices & Other Topics',
+    categories: null,
   },
 ];
 
@@ -124,16 +124,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   catalog,
   onSignOut,
 }) => {
+  const [docs, setDocs] = useState<DocumentSummary[]>([]);
+  const [reviewDoc, setReviewDoc] = useState<DocumentDetail | null>(null);
   const categoryOptions = useMemo(() => {
     const map = new Map<string, { code: DocCategory; label: string }>();
     DEFAULT_CATEGORIES.forEach((c) => map.set(c.code, c));
     (catalog.doc_categories || []).forEach((c) => {
       if (!map.has(c.code)) map.set(c.code, c);
     });
+    docs.forEach((d) => {
+      if (d.doc_category && !map.has(d.doc_category)) {
+        map.set(d.doc_category, {
+          code: d.doc_category,
+          label: d.doc_category.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()),
+        });
+      }
+    });
+    if (reviewDoc?.doc_category && !map.has(reviewDoc.doc_category)) {
+      map.set(reviewDoc.doc_category, {
+        code: reviewDoc.doc_category,
+        label: reviewDoc.doc_category.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase()),
+      });
+    }
     return Array.from(map.values());
-  }, [catalog.doc_categories]);
-
-  const [docs, setDocs] = useState<DocumentSummary[]>([]);
+  }, [catalog.doc_categories, docs, reviewDoc?.doc_category]);
   const [loadingDocs, setLoadingDocs] = useState(false);
   const [docCategoryFilter, setDocCategoryFilter] = useState<string>('all');
   const [docSearchQuery, setDocSearchQuery] = useState('');
@@ -172,7 +186,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [localStatusNote, setLocalStatusNote] = useState('');
 
   // Review & Publish drawer state
-  const [reviewDoc, setReviewDoc] = useState<DocumentDetail | null>(null);
   const [reviewCategory, setReviewCategory] = useState<DocCategory>('timetable');
   const [reviewDescription, setReviewDescription] = useState('');
   const [reviewDepartment, setReviewDepartment] = useState('');
@@ -610,10 +623,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const visibleDocs = useMemo(() => {
     const activeChip = DOC_FILTER_CHIPS.find((c) => c.id === docCategoryFilter);
+    const specializedCategories = new Set([
+      'timetable',
+      'exam_seating',
+      'exam_timetable',
+      'exam_document',
+      'proctor_directory',
+      'faculty_info',
+      'academic_calendar',
+      'fee_rules',
+    ]);
     const q = docSearchQuery.trim().toLowerCase();
     return docs.filter((d) => {
       if (!showArchived && d.status === 'archived') return false;
-      if (activeChip?.categories && !activeChip.categories.includes(d.doc_category)) return false;
+      if (activeChip?.id === 'general') {
+        if (specializedCategories.has(d.doc_category)) return false;
+      } else if (activeChip?.categories && !activeChip.categories.includes(d.doc_category)) {
+        return false;
+      }
       if (q) {
         const blob = `${d.title} ${d.original_filename} ${d.doc_category} ${d.department || ''} ${d.section || ''} ${d.description || ''}`.toLowerCase();
         if (!blob.includes(q)) return false;

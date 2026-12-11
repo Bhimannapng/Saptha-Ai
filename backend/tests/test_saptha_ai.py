@@ -950,6 +950,9 @@ class FakeAIEngine:
         self.fail_mode = fail_mode
         self.calls = 0
 
+    def is_configured(self) -> bool:
+        return True
+
     def extract_timetable(self, parsed: Any, branch_hint: str | None = None, semester_hint: int | None = None, section_hint: str | None = None) -> AIResult:
         self.calls += 1
         if self.fail_mode:
@@ -1019,19 +1022,41 @@ class FakeAIEngine:
             latency_ms=200,
         )
 
-    def classify_and_structure_document(self, filename: str, title: str, text_preview: str, hint_category: str | None = None) -> AIResult:
+    def classify_and_structure_document(
+        self,
+        filename: str,
+        title: str,
+        text_preview: str,
+        hint_category: str | None = None,
+        description: str | None = None,
+        compact: bool = False,
+    ) -> AIResult:
         if self.fail_mode:
             raise GeminiServiceError("Simulated Gemini classification outage")
+        t_low = f"{title} {text_preview[:500]}".lower()
+        cat = hint_category if hint_category and hint_category != "auto" and hint_category != "unclassified" else "university_notice"
+        if "bus" in t_low or "route" in t_low:
+            cat = "bus_schedule"
+        elif "hostel" in t_low or "mess" in t_low:
+            cat = "hostel_rules"
+        elif "scholarship" in t_low:
+            cat = "scholarship_policy"
         return AIResult(
             data=UniversalDocumentAnalysis(
-                detected_category=hint_category if hint_category and hint_category != "auto" else "university_notice",  # type: ignore[arg-type]
+                detected_category=cat,
+                title_matches_content=True,
+                mismatch_reason=None,
                 subject_and_purpose=f"Structured summary of {title}",
                 records=[
                     UniversalRecordExtracted(
-                        record_type="notice",
+                        record_type=cat,
                         title=title,
                         summary_text=text_preview[:180],
                     )
+                ],
+                generated_search_questions=[
+                    f"What are the details in {title}?",
+                    f"Show {cat.replace('_', ' ')} rules from {title}",
                 ],
             ),
             model_used="gemini-3.5-flash-lite",

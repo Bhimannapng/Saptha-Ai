@@ -33,16 +33,176 @@ from app.services.file_parser import (
 )
 from app.services.universal_intelligence import (
     analyze_title_vs_content,
+    build_compact_ai_preview,
     build_recommended_template_bytes,
     extract_document_scope_and_entities,
     extract_universal_structured_payloads,
     generate_search_questions,
+    normalize_category_slug,
 )
 from app.services.xlsx_timetable_adapter import extract_timetable_deterministically
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 _VALID_CATEGORY_CODES = {c["code"] for c in UNIVERSAL_DOC_CATEGORIES} | {"auto"}
+
+
+def _is_valid_category_slug(raw: str | None) -> bool:
+    if not raw:
+        return False
+    slug = normalize_category_slug(raw)
+    return slug in _VALID_CATEGORY_CODES or (2 <= len(slug) <= 50 and bool(re.fullmatch(r"[a-z0-9_]+", slug)))
+
+
+def _maybe_auto_enrich_universal_document(
+    *,
+    ai_engine: Any,
+    repo: Any,
+    admin: AuthenticatedUser,
+    filename: str,
+    title: str,
+    description: str | None,
+    doc_category: str,
+    requested_category: str,
+    raw_text: str,
+    tables: list[dict[str, Any]],
+    base_records: list[dict[str, Any]],
+    base_questions: list[dict[str, Any]],
+    scope: dict[str, Any],
+    has_private_srn_records: bool,
+    mismatch_warning: str | None,
+) -> dict[str, Any]:
+    """Safely use Gemini Flash-Lite on non-PII unseen/general docs to generate dynamic topic slug, facts, and search questions."""
+    protected_or_structured = {
+        "timetable",
+        "exam_seating",
+        "academic_calendar",
+        "proctor_directory",
+        "faculty_info",
+    }
+    is_configured_fn = getattr(ai_engine, "is_configured", None)
+    ai_ready = bool(is_configured_fn()) if callable(is_configured_fn) else False
+    eligible = (
+        not has_private_srn_records
+        and doc_category not in protected_or_structured
+        and ai_ready
+        and len((raw_text or "").strip()) >= 20
+        and (doc_category == "unclassified" or requested_category == "auto")
+    )
+    if not eligible:
+        return {
+            "effective_category": doc_category,
+            "records": base_records,
+            "search_questions": base_questions,
+            "summary_text": None,
+            "mismatch_warning": mismatch_warning,
+            "warnings": [],
+            "model_used": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "enriched": False,
+        }
+
+    preview = build_compact_ai_preview(title=title, description=description, tables=tables, raw_text=raw_text)
+    try:
+        res = ai_engine.classify_and_structure_document(
+            filename=filename,
+            title=title,
+            text_preview=preview,
+            hint_category=None if doc_category == "unclassified" else doc_category,
+            description=description,
+            compact=True,
+        )
+        analyzed = res.data
+        ai_slug = normalize_category_slug(analyzed.detected_category)
+        # Allow Gemini to refine 'unclassified' or generic notice/circular/rules into specific dynamic topics (e.g., bus_schedule, hostel_rules)
+        eff_cat = doc_category
+        if doc_category == "unclassified" and ai_slug != "unclassified":
+            eff_cat = ai_slug
+        elif (
+            requested_category == "auto"
+            and doc_category in ("university_notice", "circular", "rules")
+            and ai_slug not in ("unclassified", doc_category)
+        ):
+            eff_cat = ai_slug
+
+        eff_mismatch = mismatch_warning
+        if not analyzed.title_matches_content and analyzed.mismatch_reason and not eff_mismatch:
+            eff_mismatch = f"AI verification check: {analyzed.mismatch_reason}"
+
+        # Preserve exact deterministic table rows (0 hallucination); enrich prose docs lacking structured table rows
+        has_real_table_rows = any(
+            isinstance(r.get("details"), dict)
+            and any(k not in ("extraction_method", "entities") for k in r["details"].keys())
+            for r in base_records
+        )
+        ai_recs: list[dict[str, Any]] = []
+        for r in analyzed.records:
+            d = r.model_dump()
+            kv_list = d.pop("details_kv", []) or []
+            d.setdefault("details", {item["key"]: item["value"] for item in kv_list if item.get("key")})
+            d.setdefault("branch", scope.get("department"))
+            d.setdefault("semester", scope.get("semester"))
+            d.setdefault("section", scope.get("section"))
+            ai_recs.append(d)
+
+        merged_records = base_records if has_real_table_rows else (ai_recs or base_records)
+
+        # Merge deduplicated AI-generated student search questions with deterministic fact-based questions
+        merged_questions = list(base_questions)
+        seen_q = {str(q.get("question_text") or "").strip().lower() for q in merged_questions}
+        for q_text in getattr(analyzed, "generated_search_questions", []) or []:
+            clean_q = " ".join(str(q_text or "").split()).strip()
+            if len(clean_q) < 6 or clean_q.lower() in seen_q:
+                continue
+            seen_q.add(clean_q.lower())
+            merged_questions.append({
+                "question_text": clean_q[:300],
+                "keywords_text": f"{title} {eff_cat.replace('_', ' ')} {clean_q}"[:450],
+                "doc_category": eff_cat,
+                "branch": scope.get("department"),
+                "semester": scope.get("semester"),
+                "section": scope.get("section"),
+                "answer_hint_type": "ai_generated_search",
+            })
+
+        repo.log_ai_usage(
+            user_id=admin.user_id,
+            feature="auto_enrich_universal",
+            model=res.model_used,
+            input_tokens=res.input_tokens,
+            output_tokens=res.output_tokens,
+            estimated_cost_usd=res.estimated_cost_usd,
+            latency_ms=res.latency_ms,
+        )
+        return {
+            "effective_category": eff_cat,
+            "records": merged_records,
+            "search_questions": merged_questions,
+            "summary_text": (analyzed.subject_and_purpose or "").strip() or None,
+            "mismatch_warning": eff_mismatch,
+            "warnings": list(analyzed.warnings or []),
+            "model_used": res.model_used,
+            "input_tokens": res.input_tokens,
+            "output_tokens": res.output_tokens,
+            "estimated_cost_usd": res.estimated_cost_usd,
+            "enriched": True,
+        }
+    except Exception:
+        return {
+            "effective_category": doc_category,
+            "records": base_records,
+            "search_questions": base_questions,
+            "summary_text": None,
+            "mismatch_warning": mismatch_warning,
+            "warnings": ["Auto Gemini enrichment skipped cleanly (unavailable/quota); saved generic deterministic records & search cues."],
+            "model_used": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "enriched": False,
+        }
 
 
 class SrnRuleUpdate(BaseModel):
@@ -240,34 +400,36 @@ def _run_extraction(
         precomputed_universal_ai = None
 
         if requested_category == "auto" and effective_category == "unclassified" and decision.needs_ai_classification:
-            if not allow_gemini_fallback:
-                repo.update_document_classification(doc_id, "unclassified", "low")
-                return _pending_cloud_ai_response(
-                    repo=repo,
-                    settings=settings,
-                    doc_id=doc_id,
-                    version_id=version_id,
-                    effective_category="unclassified",
-                    cls_confidence="low",
-                    parsed=parsed,
-                    raw_bytes=raw_bytes,
-                    chunk_dicts=_chunks_to_dicts(parsed.chunks),
-                    reason_msg="Category could not be confidently identified locally. Assign category/process on MacBook M1 or click 'Run Cloud Gemini Fallback' for AI classification.",
-                    model_name=settings.gemini_extraction_model,
+            # Pause only if file lacks readable text (needs OCR/explicit fallback); readable unseen docs proceed to generic + C1 Auto-Enrich
+            if len((parsed.text_representation or "").strip()) < 20:
+                if not allow_gemini_fallback:
+                    repo.update_document_classification(doc_id, "unclassified", "low")
+                    return _pending_cloud_ai_response(
+                        repo=repo,
+                        settings=settings,
+                        doc_id=doc_id,
+                        version_id=version_id,
+                        effective_category="unclassified",
+                        cls_confidence="low",
+                        parsed=parsed,
+                        raw_bytes=raw_bytes,
+                        chunk_dicts=_chunks_to_dicts(parsed.chunks),
+                        reason_msg="Category could not be confidently identified without readable text. Process on MacBook M1 or click 'Run Cloud Gemini Fallback'.",
+                        model_name=settings.gemini_extraction_model,
+                    )
+                repo.set_document_status(doc_id, "analysing", None)
+                precomputed_universal_ai = ai_engine.classify_and_structure_document(
+                    filename=filename,
+                    title=title,
+                    text_preview=parsed.text_representation,
+                    hint_category=None,
                 )
-            repo.set_document_status(doc_id, "analysing", None)
-            precomputed_universal_ai = ai_engine.classify_and_structure_document(
-                filename=filename,
-                title=title,
-                text_preview=parsed.text_representation,
-                hint_category=None,
-            )
-            effective_category = precomputed_universal_ai.data.detected_category
-            cls_confidence = "medium"
-            total_in_tok += precomputed_universal_ai.input_tokens
-            total_out_tok += precomputed_universal_ai.output_tokens
-            total_cost += precomputed_universal_ai.estimated_cost_usd
-            used_models.append(precomputed_universal_ai.model_used)
+                effective_category = normalize_category_slug(precomputed_universal_ai.data.detected_category)
+                cls_confidence = "medium"
+                total_in_tok += precomputed_universal_ai.input_tokens
+                total_out_tok += precomputed_universal_ai.output_tokens
+                total_cost += precomputed_universal_ai.estimated_cost_usd
+                used_models.append(precomputed_universal_ai.model_used)
 
         repo.update_document_classification(doc_id, effective_category, cls_confidence)
 
@@ -673,17 +835,48 @@ def _run_extraction(
                 universal_records=u_recs,
                 student_records=stu_recs,
             )
+            enrich = _maybe_auto_enrich_universal_document(
+                ai_engine=ai_engine,
+                repo=repo,
+                admin=admin,
+                filename=filename,
+                title=title,
+                description=description,
+                doc_category=effective_category,
+                requested_category=requested_category,
+                raw_text=parsed.text_representation or "",
+                tables=cloud_tables,
+                base_records=u_recs,
+                base_questions=sq,
+                scope=scope,
+                has_private_srn_records=bool(ext_payload["contains_private_srn_table"] and stu_recs),
+                mismatch_warning=mismatch_warning,
+            )
+            effective_category = enrich["effective_category"]
+            u_recs = enrich["records"]
+            sq = enrich["search_questions"]
+            mismatch_warning = enrich["mismatch_warning"]
+            if enrich["mismatch_warning"] and enrich["mismatch_warning"] not in univ_warnings:
+                univ_warnings.append(enrich["mismatch_warning"])
+            for ew in enrich["warnings"]:
+                if ew and ew not in univ_warnings:
+                    univ_warnings.append(ew)
+            final_model = enrich["model_used"] or "deterministic_cloud_parser"
+            final_summary = (
+                enrich["summary_text"]
+                or f"Extracted {len(u_recs)} structured record(s) and {len(stu_recs)} SRN-locked record(s) with generic + C1 engine."
+            )
             repo.set_document_status(doc_id, "validating_records", None)
             summary = repo.save_universal_extraction(
                 doc_id=doc_id,
                 version_id=version_id,
                 doc_category=effective_category,
-                classification_confidence=cls_confidence,
-                summary_text=f"Deterministically extracted {len(u_recs)} structured record(s) and {len(stu_recs)} SRN-locked record(s) with 0 AI tokens.",
-                model_used="deterministic_cloud_parser",
-                input_tokens=total_in_tok,
-                output_tokens=total_out_tok,
-                estimated_cost_usd=total_cost,
+                classification_confidence="high" if enrich["enriched"] else cls_confidence,
+                summary_text=final_summary,
+                model_used=final_model,
+                input_tokens=total_in_tok + enrich["input_tokens"],
+                output_tokens=total_out_tok + enrich["output_tokens"],
+                estimated_cost_usd=total_cost + enrich["estimated_cost_usd"],
                 warnings=univ_warnings,
                 records=u_recs,
                 chunks=safe_chunks,
@@ -706,12 +899,16 @@ def _run_extraction(
             return {
                 **summary,
                 "detected_category": effective_category,
-                "extraction_mode": "deterministic",
-                "model_used": "deterministic_cloud_parser",
+                "extraction_mode": "hybrid_c1_auto_enrich" if enrich["enriched"] else "deterministic",
+                "model_used": final_model,
                 "warnings": univ_warnings,
                 "gemini_recommendation": {
                     "recommended": False,
-                    "reason": "Readable document extracted deterministically (0 AI tokens). Optional Cloud Gemini Fallback is available for deeper semantic structuring.",
+                    "reason": (
+                        "Auto-enriched unseen public document via Gemini Flash-Lite (non-PII excerpt only)."
+                        if enrich["enriched"]
+                        else "Readable document extracted deterministically (0 AI tokens)."
+                    ),
                     **cost_info,
                 },
             }
@@ -838,8 +1035,10 @@ async def upload_and_extract_document(
     clean_title = " ".join((title or "").split())
     if len(clean_title) < 2:
         raise HTTPException(status_code=422, detail="Document title is required.")
-    if doc_category not in _VALID_CATEGORY_CODES:
+    if not _is_valid_category_slug(doc_category):
         raise HTTPException(status_code=422, detail=f"Invalid document category '{doc_category}'.")
+    if doc_category != "auto":
+        doc_category = normalize_category_slug(doc_category)
 
     raw_bytes = await file.read()
     try:
@@ -924,6 +1123,7 @@ async def upload_and_extract_document(
 
 @router.post("/documents/ingest-local")
 async def ingest_local_processed_document(
+    request: Request,
     file: UploadFile = File(...),
     extraction_json: str = Form(...),
     title: str = Form(...),
@@ -974,13 +1174,45 @@ async def ingest_local_processed_document(
                 },
             }
 
-    valid_categories = {c["code"] for c in UNIVERSAL_DOC_CATEGORIES}
-    doc_category = str(payload.get("detected_category") or "unclassified")
-    if doc_category not in valid_categories:
-        doc_category = "unclassified"
+    doc_category = normalize_category_slug(str(payload.get("detected_category") or "unclassified"))
     processing_source = str(payload.get("processing_source") or "local_mac")
 
     clean_desc = " ".join((description or payload.get("description") or "").split()) or None
+    local_stu_recs = list(payload.get("student_records") or [])
+    local_univ_recs = list(payload.get("universal_records") or [])
+    local_search_qs = list(payload.get("search_questions") or [])
+    local_warnings = list(payload.get("warnings") or [])
+    local_summary = str(payload.get("summary_text") or f"Processed locally on MacBook ({file_type.upper()}).")
+    local_mismatch = payload.get("mismatch_warning")
+    local_scope = dict(payload.get("structured_payload") or {})
+
+    enrich_local = _maybe_auto_enrich_universal_document(
+        ai_engine=request.app.state.ai_engine,
+        repo=repo,
+        admin=admin,
+        filename=filename,
+        title=clean_title,
+        description=clean_desc,
+        doc_category=doc_category,
+        requested_category="auto" if doc_category == "unclassified" else doc_category,
+        raw_text=str(payload.get("raw_extracted_text") or ""),
+        tables=list(payload.get("extracted_tables") or []),
+        base_records=local_univ_recs,
+        base_questions=local_search_qs,
+        scope=local_scope,
+        has_private_srn_records=bool(local_stu_recs),
+        mismatch_warning=local_mismatch,
+    )
+    if enrich_local["enriched"]:
+        doc_category = enrich_local["effective_category"]
+        local_univ_recs = enrich_local["records"]
+        local_search_qs = enrich_local["search_questions"]
+        local_summary = enrich_local["summary_text"] or local_summary
+        local_mismatch = enrich_local["mismatch_warning"]
+        for ew in enrich_local["warnings"]:
+            if ew and ew not in local_warnings:
+                local_warnings.append(ew)
+
     doc_rec = repo.create_document_record(
         doc_category=doc_category,
         title=clean_title,
@@ -1003,8 +1235,8 @@ async def ingest_local_processed_document(
         doc_id=doc_rec["id"],
         version_id=doc_rec["version_id"],
         doc_category=doc_category,
-        classification_confidence=str(payload.get("classification_confidence") or "high"),
-        summary_text=str(payload.get("summary_text") or f"Processed locally on MacBook ({file_type.upper()})."),
+        classification_confidence="high" if enrich_local["enriched"] else str(payload.get("classification_confidence") or "high"),
+        summary_text=local_summary,
         processing_source=processing_source,
         page_or_sheet_count=int(payload.get("page_or_sheet_count") or 1),
         extracted_chars=int(payload.get("extracted_chars") or 0),
@@ -1014,17 +1246,17 @@ async def ingest_local_processed_document(
         extracted_tables=list(payload.get("extracted_tables") or []),
         raw_extracted_text=str(payload.get("raw_extracted_text") or ""),
         processing_duration_ms=int(payload.get("processing_duration_ms") or 0),
-        warnings=list(payload.get("warnings") or []),
+        warnings=local_warnings,
         timetable_entries=list(payload.get("timetable_entries") or []),
         exam_seating_entries=list(payload.get("exam_seating_entries") or []),
         academic_calendar_entries=list(payload.get("academic_calendar_entries") or []),
-        universal_records=list(payload.get("universal_records") or []),
+        universal_records=local_univ_recs,
         chunks=list(payload.get("chunks") or []),
         ocr_engine_used=payload.get("ocr_engine_used"),
-        student_records=list(payload.get("student_records") or []),
-        search_questions=list(payload.get("search_questions") or []),
-        mismatch_warning=payload.get("mismatch_warning"),
-        structured_payload=dict(payload.get("structured_payload") or {}),
+        student_records=local_stu_recs,
+        search_questions=local_search_qs,
+        mismatch_warning=local_mismatch,
+        structured_payload=local_scope,
         department=payload.get("department"),
         semester=payload.get("semester"),
         section=payload.get("section"),
@@ -1051,9 +1283,9 @@ async def ingest_local_processed_document(
         "extraction": {
             **summary,
             "detected_category": doc_category,
-            "extraction_mode": processing_source,
+            "extraction_mode": "hybrid_c1_auto_enrich" if enrich_local["enriched"] else processing_source,
             "processing_source": processing_source,
-            "warnings": list(payload.get("warnings") or []),
+            "warnings": local_warnings,
             "gemini_recommendation": payload.get("gemini_recommendation"),
         },
     }

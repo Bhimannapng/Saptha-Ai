@@ -43,6 +43,34 @@ _DATE_TOKEN_PAT = re.compile(
 )
 
 
+def normalize_category_slug(raw: str | None) -> str:
+    """Normalize any standard or model-created category label into a safe snake_case slug."""
+    cleaned = re.sub(r"[^a-z0-9]+", "_", (raw or "").lower()).strip("_")
+    return cleaned[:50] or "unclassified"
+
+
+def build_compact_ai_preview(
+    title: str,
+    description: str | None,
+    tables: list[dict[str, Any]],
+    raw_text: str,
+    max_chars: int = 2400,
+) -> str:
+    """Build a token-efficient excerpt (headers + sample rows + text lead) for free-tier Gemini auto-enrich."""
+    parts: list[str] = [f"Title: {title}"]
+    if description:
+        parts.append(f"Description: {description}")
+    for tbl in (tables or [])[:2]:
+        rows = tbl.get("rows") or []
+        if rows:
+            sample = [" | ".join(str(c or "") for c in r[:10]) for r in rows[:5]]
+            parts.append(f"Table Sample ({tbl.get('source_sheet') or tbl.get('source_page') or 'Table'}):\n" + "\n".join(sample))
+    body_budget = max(600, max_chars - sum(len(p) for p in parts))
+    if raw_text:
+        parts.append("Excerpt:\n" + raw_text[:body_budget])
+    return "\n\n".join(parts)[:max_chars]
+
+
 def _score_text_categories(corpus: str) -> list[tuple[str, int]]:
     low = (corpus or "").lower()
     scores: list[tuple[str, int]] = []
@@ -517,6 +545,53 @@ def extract_universal_structured_payloads(
                     "review_note": "Verify exam date format" if (date_raw and not iso_d) else None,
                 })
 
+        # Case 4: Generic Arbitrary Table Row Extractor (works for Bus Routes, Hostel Fees, Scholarships, Clubs, etc.)
+        elif doc_category not in ("timetable", "exam_seating", "academic_calendar") and len(rows) >= 2 and len(universal_records) < 200:
+            # Find header row as earliest multi-column row without SRN/pure numbers
+            gen_hdr_idx = 0
+            for r_i in range(min(5, len(rows))):
+                non_empty_cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[r_i] if str(c or "").strip()]
+                if len(non_empty_cells) >= 2 and not all(re.fullmatch(r"[\d.,/:-]+", x) for x in non_empty_cells):
+                    gen_hdr_idx = r_i
+                    break
+            raw_hdrs = [re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[gen_hdr_idx]]
+            if sum(1 for h in raw_hdrs if h) >= 2:
+                rec_slug = normalize_category_slug(doc_category if doc_category != "unclassified" else title)
+                for r_offset, row in enumerate(rows[gen_hdr_idx + 1:], start=gen_hdr_idx + 2):
+                    if len(universal_records) >= 200:
+                        break
+                    row_kv: dict[str, str] = {}
+                    row_date: str | None = None
+                    for c_i, cell in enumerate(row):
+                        val_s = re.sub(r"\s+", " ", str(cell or "")).strip()
+                        if not val_s:
+                            continue
+                        col_name = raw_hdrs[c_i] if c_i < len(raw_hdrs) and raw_hdrs[c_i] else f"Column_{c_i + 1}"
+                        row_kv[col_name] = val_s
+                        if not row_date:
+                            row_date = _parse_iso_date(val_s)
+                    if not row_kv:
+                        continue
+                    first_vals = list(row_kv.values())
+                    row_title = " — ".join(first_vals[:2])[:160]
+                    universal_records.append({
+                        "record_type": rec_slug,
+                        "title": row_title,
+                        "branch": dept_default,
+                        "semester": sem_default,
+                        "section": sec_default,
+                        "event_date": row_date or scope.get("effective_date"),
+                        "academic_year": acad_year,
+                        "details": row_kv,
+                        "summary_text": " | ".join(f"{k}: {v}" for k, v in row_kv.items())[:1800],
+                        "source_sheet": sheet_label,
+                        "source_page": tbl.get("source_page"),
+                        "source_row": tbl.get("start_row", 0) + r_offset,
+                        "confidence": "high",
+                        "needs_review": False,
+                        "review_note": None,
+                    })
+
     # Also build clean fallback/general structured records from chunks when none were table-extracted
     if not universal_records and not student_records and doc_category not in ("timetable", "exam_seating") and chunks:
         seen_titles: set[str] = set()
@@ -656,7 +731,15 @@ def generate_search_questions(
                 _add(f"When is the {subj} examination?", f"exam date {subj} {dt}", r_branch, r_sem, r_sec)
         else:
             rtitle = rec.get("title") or title
-            _add(f"What does {rtitle} say?", f"{title} {rtitle} {rec.get('summary_text', '')[:150]}", r_branch, r_sem, r_sec, hint_type="chunk")
+            det_keys = [str(k) for k in det.keys() if k not in ("extraction_method", "entities")] if isinstance(det, dict) else []
+            det_vals = [str(v) for k, v in det.items() if k not in ("extraction_method", "entities") and v] if isinstance(det, dict) else []
+            kw_extra = " ".join(det_vals[:6])
+            if det_keys:
+                _add(f"What is {rtitle} in {title}?", f"{title} {rtitle} {' '.join(det_keys)} {kw_extra}", r_branch, r_sem, r_sec)
+                if len(questions) < 25 and len(det_keys) >= 2:
+                    _add(f"Show {', '.join(det_keys[:3])} for {rtitle}", f"{title} {rtitle} {kw_extra}", r_branch, r_sem, r_sec)
+            else:
+                _add(f"What does {rtitle} say?", f"{title} {rtitle} {rec.get('summary_text', '')[:150]}", r_branch, r_sem, r_sec, hint_type="chunk")
 
     # 2. Timetable questions (grouped by section & subjects, NOT per-row bloat)
     if doc_category == "timetable" and timetable_entries:
@@ -703,7 +786,13 @@ def generate_search_questions(
             else:
                 _add(f"Show my personal {c} details", f"{c} {title}", dept, sem, sec, hint_type="student_record")
 
-    # 6. General headings cues
+    # 6. Key-Value relationships & General headings cues (works for any unseen notice/circular/handbook)
+    for rel in (scope.get("relationships") or [])[:12]:
+        rk = rel.get("relation") or ""
+        rv = rel.get("value") or ""
+        if rk and rv:
+            _add(f"What is the {rk} in {title}?", f"{title} {rk} {rv}", dept, sem, sec, hint_type="structured_record")
+
     for h in (scope.get("headings") or [])[:10]:
         _add(f"Tell me about {h} in {title}", f"{title} {h} {doc_category}", dept, sem, sec, hint_type="chunk")
 

@@ -559,3 +559,75 @@ def test_universal_document_management_privacy_isolation_and_hybrid_search(monke
     assert arch_res.json()["document"]["status"] == "archived"
     assert arch_res.json()["document"]["is_published"] is False
     assert ai.calls == 0
+
+
+def test_c1_dynamic_category_auto_enrich_arbitrary_table_and_graceful_fallback(monkeypatch) -> None:
+    """Verify Option C1 auto-creates unseen categories (bus_schedule), keeps deterministic rows, and falls back to generic Python if Gemini fails."""
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.main import create_app
+    from app.services.chat_service import clear_qa_cache
+    from tests.test_saptha_ai import FakeAIEngine, InMemoryRepo
+
+    clear_qa_cache()
+    settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
+    repo = InMemoryRepo(srn_regex=settings.srn_regex)
+    ai = FakeAIEngine()
+    app = create_app(custom_repo=repo, custom_ai_engine=ai)
+
+    tokens = {
+        "stu": {"uid": "fb_stu", "email": "s@gmail.com", "email_verified": True},
+        "admin": {"uid": "fb_adm", "email": "bhimanna2006@gmail.com", "email_verified": True},
+    }
+    monkeypatch.setattr("app.security.auth.verify_firebase_id_token", lambda tok, _s: tokens[tok])
+    client = TestClient(app)
+    admin_h = {"Authorization": "Bearer admin"}
+    stu_h = {"Authorization": "Bearer stu"}
+
+    client.put(
+        "/api/student/profile",
+        headers=stu_h,
+        json={"full_name": "Aarav", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+    )
+
+    # 1. Unseen College Bus Routes CSV -> Gemini auto-invents 'bus_schedule' category slug + search questions while preserving generic table rows!
+    bus_csv = (
+        b"Route No,Boarding Point,Pickup Time,Driver Phone\n"
+        b"Route 4,Hebbal Ring Road,7:45 AM,9845077889\n"
+        b"Route 9,Yelahanka New Town,8:00 AM,9845077990\n"
+    )
+    up_bus = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "College Bus Routes Odd 2026"},
+        files={"file": ("bus_routes.csv", bus_csv, "text/csv")},
+    )
+    assert up_bus.status_code == 200
+    bus_body = up_bus.json()
+    assert bus_body["extraction"]["extraction_mode"] == "hybrid_c1_auto_enrich"
+    bus_doc = bus_body["document"]
+    assert bus_doc["doc_category"] == "bus_schedule"
+    assert len(bus_doc["universal_records"]) == 2
+    assert bus_doc["universal_records"][0]["details"]["Boarding Point"] == "Hebbal Ring Road"
+    assert len(bus_doc["search_questions"]) >= 3
+
+    client.post(f"/api/admin/documents/{bus_doc['id']}/publish", headers=admin_h)
+    ask_bus = client.post("/api/student/ask", headers=stu_h, json={"question": "What time does the Hebbal bus leave?"})
+    assert ask_bus.status_code == 200
+    assert ask_bus.json()["source_type"] == "hybrid"
+
+    # 2. Gemini outage during upload of unseen general TXT -> falls back gracefully to generic Python extraction (status == review_ready)
+    ai.fail_mode = True
+    hostel_txt = b"SAPTHAGIRI HOSTEL RULES\nCurfew Time: 10:00 PM\nMess Breakfast: 7:30 AM to 9:00 AM\nWarden Cabin: Block H-101\n"
+    up_hostel = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "Boys Hostel Rules & Mess Timings"},
+        files={"file": ("hostel.txt", hostel_txt, "text/plain")},
+    )
+    assert up_hostel.status_code == 200
+    h_doc = up_hostel.json()["document"]
+    assert h_doc["status"] == "review_ready"
+    q_txt = " | ".join(q["question_text"] for q in h_doc["search_questions"]).lower()
+    assert "curfew time" in q_txt or "warden cabin" in q_txt
