@@ -457,3 +457,78 @@ def test_universal_proctor_fees_mismatch_and_search_generation(local_client):
     assert bus_body["universal_records"][0]["details"]["Pickup Time"] == "7:45 AM"
     bus_qs = " | ".join(q["question_text"] for q in bus_body["search_questions"]).lower()
     assert "hebbal" in bus_qs or "route 4" in bus_qs
+
+
+
+def test_wrapped_srn_header_only_preview_and_column_search_questions(local_client):
+    """Future-proof test: wrapped/multiline SRNs, dynamic column search questions, and zero-PII header preview."""
+    import io
+    from docx import Document
+    from app.universal_intelligence import build_compact_ai_preview
+
+    client, tok = local_client
+    hdrs = {"Authorization": "Bearer valid-admin-jwt", "X-Local-Pairing-Token": tok}
+
+    # Build a DOCX containing an unseen student allocation sheet with wrapped multiline SRNs
+    doc = Document()
+    doc.add_heading("SNPSU Campus Hackathon Allocation", level=1)
+    tbl = doc.add_table(rows=4, cols=5)
+    headers = ["SRN", "Student Name", "Hackathon Team", "Table No", "Mentor"]
+    for c_idx, h in enumerate(headers):
+        tbl.cell(0, c_idx).text = h
+    rows_data = [
+        ["25SUUBECS0\n210", "Bhimanna", "Team Nova", "T-12", "Prof. Rajesh"],
+        ["25SUUBECS0\n211", "Kiran", "Team Atlas", "T-14", "Prof. Meena"],
+        ["NOTE", "Legend: Bring college ID card", "Report 9 AM", "-", "-"],
+    ]
+    for r_idx, row_vals in enumerate(rows_data, start=1):
+        for c_idx, val in enumerate(row_vals):
+            tbl.cell(r_idx, c_idx).text = val
+
+    buf = io.BytesIO()
+    doc.save(buf)
+
+    resp = client.post(
+        "/local/process",
+        headers=hdrs,
+        data={"doc_category": "auto", "title": "Hackathon Team Allocation"},
+        files={
+            "file": (
+                "hackathon_teams.docx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    srns = {r["srn"] for r in body["student_records"]}
+    assert srns == {"25SUUBECS0210", "25SUUBECS0211"}
+
+    # Ensure zero SRN PII leaks into shared chunks
+    chunks_blob = " ".join(c["chunk_text"] for c in body["chunks"])
+    assert "25SUUBECS0210" not in chunks_blob
+    assert "25SUUBECS0211" not in chunks_blob
+    assert "Team Nova" not in chunks_blob
+
+    # Column-header search questions should cover unseen dynamic columns automatically
+    q_blob = " | ".join(q["question_text"] for q in body["search_questions"]).lower()
+    assert "hackathon team" in q_blob or "table no" in q_blob
+
+    # Verify zero-PII header-only preview omits every SRN and student row while retaining title + headers
+    preview = build_compact_ai_preview(
+        title="Hackathon Team Allocation",
+        description="Official team list",
+        tables=body["extracted_tables"],
+        raw_text=body["raw_extracted_text"],
+        header_only_pii_safe=True,
+    )
+    assert "Hackathon Team Allocation" in preview
+    assert "SRN Table Schema" in preview
+    assert "Columns:" in preview
+    assert "Hackathon Team" in preview
+    assert "Table No" in preview
+    assert "25SUUBECS0210" not in preview
+    assert "25SUUBECS0211" not in preview
+    assert "Team Nova" not in preview
+    assert "Team Atlas" not in preview

@@ -666,3 +666,156 @@ def test_c1_dynamic_category_auto_enrich_arbitrary_table_and_graceful_fallback(m
     assert h_doc["status"] == "review_ready"
     q_txt = " | ".join(q["question_text"] for q in h_doc["search_questions"]).lower()
     assert "curfew time" in q_txt or "warden cabin" in q_txt
+
+
+
+def test_future_unseen_student_docs_isolation_no_wrong_fallback_and_zero_pii_enrich(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure unseen personal topics never leak unrelated records (e.g. Proctor) and support zero-PII header enrich."""
+    from fastapi.testclient import TestClient
+    from test_saptha_ai import FakeAIEngine, InMemoryRepo
+    from app.config import Settings
+    from app.main import create_app
+    from app.models import UniversalDocumentAnalysis
+    from app.services.ai_engine import AIResult
+    from app.services.chat_service import clear_qa_cache
+
+    clear_qa_cache()
+    settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
+    repo = InMemoryRepo(srn_regex=settings.srn_regex)
+    ai = FakeAIEngine()
+    captured_previews: list[str] = []
+
+    def _spy_classify(
+        filename: str,
+        title: str,
+        text_preview: str,
+        hint_category: str | None = None,
+        description: str | None = None,
+        compact: bool = False,
+    ) -> AIResult:
+        captured_previews.append(text_preview)
+        return AIResult(
+            data=UniversalDocumentAnalysis(
+                detected_category="academic_performance",
+                subject_and_purpose="Header-only enriched semester academic summary.",
+                records=[],
+                generated_search_questions=[
+                    "What is my SGPA in Sem 3 Academic Summary?",
+                    "Did I pass Sem 3 Academic Summary?",
+                ],
+            ),
+            model_used="gemini-2.5-flash-lite",
+            input_tokens=45,
+            output_tokens=20,
+            estimated_cost_usd=0.0,
+            latency_ms=10,
+        )
+
+    ai.classify_and_structure_document = _spy_classify  # type: ignore[method-assign]
+    app = create_app(custom_repo=repo, custom_ai_engine=ai)
+
+    tokens = {
+        "student": {"uid": "fb_stu_gen", "email": "stu@gmail.com", "email_verified": True},
+        "admin": {"uid": "fb_adm_gen", "email": "bhimanna2006@gmail.com", "email_verified": True},
+    }
+    monkeypatch.setattr("app.security.auth.verify_firebase_id_token", lambda tok, _s: tokens[tok])
+    client = TestClient(app)
+
+    admin_h = {"Authorization": "Bearer admin"}
+    stu_h = {"Authorization": "Bearer student"}
+    assert (
+        client.put(
+            "/api/student/profile",
+            headers=stu_h,
+            json={"full_name": "Kiran", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+        ).status_code
+        == 200
+    )
+
+    # 1. Publish Proctor Details + Timetable + Exam Seating first
+    proctor_csv = (
+        "SRN,Proctor Name,Proctor Phone,Office\n"
+        "25SUUBECS0210,Prof. Suresh Hegde,+91 97413 89230,Block C 102\n"
+    ).encode("utf-8")
+    r_proc = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "CSE 04 proctor details"},
+        files={"file": ("proctor.csv", proctor_csv, "text/csv")},
+    )
+    assert r_proc.status_code == 200
+    proc_doc_id = r_proc.json()["document"]["id"]
+    assert client.post(f"/api/admin/documents/{proc_doc_id}/publish", headers=admin_h).status_code == 200
+
+    # Asking for unseen personal/campus topics when ONLY Proctor exists must NEVER leak Proctor and must spend 0 AI calls
+    ai_calls_before = ai.calls
+    for missing_q in ("Hey my result", "What is my SGPA?", "What is my library fine?", "Check my hostel dues"):
+        resp = client.post("/api/student/ask", headers=stu_h, json={"question": missing_q})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["source_type"] == "unavailable"
+        assert data["used_ai"] is False
+        assert "Suresh Hegde" not in data["answer"]
+        assert "proctor" not in data["answer"].lower()
+    assert ai.calls == ai_calls_before
+
+    # 2. Upload an unseen SRN-protected document ("3 Sem Performance") WITHOUT publishing yet (approved only)
+    perf_csv = (
+        "SRN,Name,25CS301,SGPA,Outcome\n"
+        "25SUUBECS0210,Kiran,86,8.75,CLEAR\n"
+        "25SUUBECS0999,Other,41,6.10,CLEAR\n"
+    ).encode("utf-8")
+    r_perf = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "Sem 3 Academic Summary"},
+        files={"file": ("sem3_summary.csv", perf_csv, "text/csv")},
+    )
+    assert r_perf.status_code == 200
+    perf_doc = r_perf.json()["document"]
+    perf_id = perf_doc["id"]
+
+    # Zero-PII header-only auto-enrich must have run for the unseen unclassified SRN doc without sending SRN PII
+    assert len(captured_previews) == 1
+    assert "25SUUBECS0210" not in captured_previews[0]
+    assert "25SUUBECS0999" not in captured_previews[0]
+    assert "8.75" not in captured_previews[0]
+    assert "6.10" not in captured_previews[0]
+    assert "Kiran" not in captured_previews[0]
+    assert "SGPA" in captured_previews[0]
+    assert perf_doc["doc_category"] == "academic_performance"
+
+    # Approve (Hold) MUST NOT publish live to students yet
+    assert client.post(f"/api/admin/documents/{perf_id}/approve", headers=admin_h).status_code == 200
+    r_unpub = client.post("/api/student/ask", headers=stu_h, json={"question": "Hey my result"})
+    assert r_unpub.status_code == 200
+    assert r_unpub.json()["source_type"] == "unavailable"
+    assert "Suresh Hegde" not in r_unpub.json()["answer"]
+
+    # 3. Publish live -> now student gets ONLY their SGPA/result record, while "Who is my proctor?" stays separate
+    assert client.post(f"/api/admin/documents/{perf_id}/publish", headers=admin_h).status_code == 200
+
+    r_res = client.post("/api/student/ask", headers=stu_h, json={"question": "Hey my result"})
+    assert r_res.status_code == 200
+    assert "8.75" in r_res.json()["answer"]
+    assert "6.10" not in r_res.json()["answer"]
+    assert "Suresh Hegde" not in r_res.json()["answer"]
+
+    r_sgpa = client.post("/api/student/ask", headers=stu_h, json={"question": "What is my SGPA?"})
+    assert r_sgpa.status_code == 200
+    assert "8.75" in r_sgpa.json()["answer"]
+    assert "Suresh Hegde" not in r_sgpa.json()["answer"]
+
+    r_proctor = client.post("/api/student/ask", headers=stu_h, json={"question": "Who is my proctor?"})
+    assert r_proctor.status_code == 200
+    assert "Suresh Hegde" in r_proctor.json()["answer"]
+    assert "8.75" not in r_proctor.json()["answer"]
+
+    # Unrelated still-missing topic stays unavailable cleanly
+    r_lib = client.post("/api/student/ask", headers=stu_h, json={"question": "What is my library fine?"})
+    assert r_lib.status_code == 200
+    assert r_lib.json()["source_type"] == "unavailable"
+    assert "Suresh Hegde" not in r_lib.json()["answer"]
+    assert "8.75" not in r_lib.json()["answer"]

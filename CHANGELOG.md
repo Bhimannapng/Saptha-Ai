@@ -2,6 +2,20 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.6.3] - 2026-12-11
+### Fixed & Improved
+- **Strict Personal Record Isolation & Honest Unavailable Responses (`chat_service.py`):**
+  - Removed the blind `student_rows` fallback when a student's requested personal topic (e.g., results, fees, hostel dues, library fines) has no published matching record.
+  - Extracted shared `_filter_matching_student_records` helper for both fast-path lookup and `universal_ctx["student_records"]` attachment, matching topic groups and dynamic column/title tokens across any future unseen per-SRN document.
+  - Fixed `asks_for_doc_facts` to check timetable/exam relevance (`tt_relevant` / `exam_relevant`) instead of any non-empty timetable blocking missing-topic short-circuits, and ignored non-evidence `search_hits` alone so unpublished queries do not waste Gemini calls.
+- **Zero-PII Header-Only Gemini Auto-Enrich & Wrapped SRN Extraction (`universal_intelligence.py`, `admin.py`):**
+  - Added `header_only_pii_safe=True` to `build_compact_ai_preview` (using `_cell_or_line_has_srn`) so future unseen SRN documents classify dynamically and generate rich search questions from column headers/legends without exposing any SRN, name, mark, or balance to Gemini while preserving deterministic `student_records`.
+  - Handled line-wrapped SRNs split across newlines or joined with ` / ` (`"25SUUBECS0 / 210"`) in DOCX/PDF tables and expanded `generate_search_questions` to synthesize column-header queries automatically.
+- **Admin Direct Publishing Clarity (`AdminDashboard.tsx`):**
+  - Added a direct emerald **`Publish Live`** quick action on Document Library rows and relabeled **`Approve`** to **`Approve (Hold)`** so admins do not leave documents in draft `approved` (`is_active = False`) state unintentionally.
+- **Regression Tests:**
+  - Added `test_wrapped_srn_header_only_preview_and_column_search_questions` (`local_processor`, 5 total passing) and `test_future_unseen_student_docs_isolation_no_wrong_fallback_and_zero_pii_enrich` (`backend`, 20 total passing).
+
 ## [0.6.2] - 2026-12-11
 ### Added
 - **Dynamic Auto-Learned Search Routing & Any-Topic SRN Sheet Matching (`db.py`, `chat_service.py`):**

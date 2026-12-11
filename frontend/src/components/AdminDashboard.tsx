@@ -509,9 +509,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const res = await api.approveDocument(doc.id);
       if (reviewDoc?.id === doc.id) loadIntoReview(res.document, geminiEstNote);
       await fetchDocs();
-      setBanner({ type: 'ok', text: `"${doc.title}" marked as Approved.` });
+      setBanner({
+        type: 'ok',
+        text: `"${doc.title}" marked as Approved (Hold). Click "Publish Live" when ready for students.`,
+      });
     } catch (err: unknown) {
       setBanner({ type: 'err', text: (err as Error)?.message || 'Approve failed.' });
+    }
+  };
+
+  const handleQuickPublish = async (doc: DocumentSummary) => {
+    setBanner(null);
+    try {
+      const res = await api.publishDocument(doc.id, {
+        docCategory: doc.doc_category,
+      });
+      if (reviewDoc?.id === doc.id) loadIntoReview(res.document, geminiEstNote);
+      await fetchDocs();
+      setBanner({ type: 'ok', text: `"${doc.title}" is now published live to students!` });
+    } catch (err: unknown) {
+      setBanner({ type: 'err', text: (err as Error)?.message || 'Publish failed.' });
     }
   };
 
@@ -1210,13 +1227,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       >
                         Review & Publish
                       </button>
-                      {doc.status !== 'published' && doc.status !== 'approved' && doc.status !== 'archived' && doc.status !== 'failed' && (
+                      {doc.status !== 'published' && doc.status !== 'archived' && doc.status !== 'failed' && doc.status !== 'awaiting_cloud_ai' && (
+                        <button
+                          type="button"
+                          onClick={() => handleQuickPublish(doc)}
+                          title="Make this document active and searchable by students immediately"
+                          className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                        >
+                          Publish Live
+                        </button>
+                      )}
+                      {doc.status !== 'published' && doc.status !== 'approved' && doc.status !== 'archived' && doc.status !== 'failed' && doc.status !== 'awaiting_cloud_ai' && (
                         <button
                           type="button"
                           onClick={() => handleQuickApprove(doc)}
+                          title="Mark as reviewed/approved on hold without publishing live to students yet"
                           className="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer"
                         >
-                          Approve
+                          Approve (Hold)
                         </button>
                       )}
                       <button

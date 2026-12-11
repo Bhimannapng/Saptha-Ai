@@ -83,11 +83,13 @@ def _maybe_auto_enrich_universal_document(
     is_configured_fn = getattr(ai_engine, "is_configured", None)
     ai_ready = bool(is_configured_fn()) if callable(is_configured_fn) else False
     eligible = (
-        not has_private_srn_records
-        and doc_category not in protected_or_structured
+        doc_category not in protected_or_structured
         and ai_ready
-        and len((raw_text or "").strip()) >= 20
-        and (doc_category == "unclassified" or requested_category == "auto")
+        and (len((raw_text or "").strip()) >= 20 or bool(tables))
+        and (
+            doc_category == "unclassified"
+            or (requested_category == "auto" and not has_private_srn_records)
+        )
     )
     if not eligible:
         return {
@@ -104,7 +106,13 @@ def _maybe_auto_enrich_universal_document(
             "enriched": False,
         }
 
-    preview = build_compact_ai_preview(title=title, description=description, tables=tables, raw_text=raw_text)
+    preview = build_compact_ai_preview(
+        title=title,
+        description=description,
+        tables=tables,
+        raw_text=raw_text,
+        header_only_pii_safe=has_private_srn_records,
+    )
     try:
         res = ai_engine.classify_and_structure_document(
             filename=filename,
@@ -147,7 +155,11 @@ def _maybe_auto_enrich_universal_document(
             d.setdefault("section", scope.get("section"))
             ai_recs.append(d)
 
-        merged_records = base_records if has_real_table_rows else (ai_recs or base_records)
+        merged_records = (
+            base_records
+            if (has_private_srn_records or has_real_table_rows)
+            else (ai_recs or base_records)
+        )
 
         # Merge deduplicated AI-generated student search questions with deterministic fact-based questions
         merged_questions = list(base_questions)

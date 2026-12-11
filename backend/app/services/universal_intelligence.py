@@ -49,25 +49,57 @@ def normalize_category_slug(raw: str | None) -> str:
     return cleaned[:50] or "unclassified"
 
 
+def _cell_or_line_has_srn(text: str) -> bool:
+    """Detect SNPSU SRNs even when line-wrapped across newlines or joined with ' / '."""
+    if _SRN_ANY_PAT.search(text):
+        return True
+    if _SRN_ANY_PAT.search(re.sub(r"\s*/\s*", "", text)):
+        return True
+    return any(_SRN_ANY_PAT.search(re.sub(r"[\s/]+", "", seg)) for seg in re.split(r"\s*\|\s*|\t", text))
+
+
 def build_compact_ai_preview(
     title: str,
     description: str | None,
     tables: list[dict[str, Any]],
     raw_text: str,
     max_chars: int = 2400,
+    header_only_pii_safe: bool = False,
 ) -> str:
-    """Build a token-efficient excerpt (headers + sample rows + text lead) for free-tier Gemini auto-enrich."""
+    """Build a token-efficient excerpt (headers + sample rows + text lead); scrubs SRN rows when header_only_pii_safe=True."""
     parts: list[str] = [f"Title: {title}"]
     if description:
         parts.append(f"Description: {description}")
-    for tbl in (tables or [])[:2]:
+    for tbl in (tables or [])[:3]:
         rows = tbl.get("rows") or []
-        if rows:
-            sample = [" | ".join(str(c or "") for c in r[:10]) for r in rows[:5]]
-            parts.append(f"Table Sample ({tbl.get('source_sheet') or tbl.get('source_page') or 'Table'}):\n" + "\n".join(sample))
-    body_budget = max(600, max_chars - sum(len(p) for p in parts))
+        if not rows:
+            continue
+        sheet_lbl = tbl.get("source_sheet") or tbl.get("source_page") or "Table"
+        if header_only_pii_safe:
+            has_srn_in_tbl = any(
+                _cell_or_line_has_srn(" | ".join(str(c or "") for c in r)) for r in rows[:20]
+            ) or any(
+                "srn" in str(c or "").lower() or "usn" in str(c or "").lower() for r in rows[:3] for c in r
+            )
+            if has_srn_in_tbl:
+                hdr_idx, _ = _find_header_and_rows(rows)
+                hdr_line = " | ".join(re.sub(r"\s+", " ", str(c or "")).strip() for c in rows[hdr_idx][:15] if str(c or "").strip())
+                parts.append(
+                    f"SRN Table Schema ({sheet_lbl} — {max(0, len(rows) - hdr_idx - 1)} student rows scrubbed for privacy):\n"
+                    f"Columns: {hdr_line}"
+                )
+                continue
+        sample = [" | ".join(re.sub(r"\s+", " ", str(c or "")).strip() for c in r[:10]) for r in rows[:5]]
+        parts.append(f"Table Sample ({sheet_lbl}):\n" + "\n".join(sample))
+    body_budget = max(500, max_chars - sum(len(p) for p in parts))
     if raw_text:
-        parts.append("Excerpt:\n" + raw_text[:body_budget])
+        if header_only_pii_safe:
+            safe_lines = [ln for ln in raw_text.splitlines() if not _cell_or_line_has_srn(ln)]
+            clean_body = "\n".join(safe_lines)
+        else:
+            clean_body = raw_text
+        if clean_body.strip():
+            parts.append("Excerpt:\n" + clean_body[:body_budget])
     return "\n\n".join(parts)[:max_chars]
 
 
@@ -396,7 +428,11 @@ def extract_universal_structured_payloads(
             for r_offset, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
                 if srn_col >= len(row):
                     continue
-                srn_matches = _SRN_ANY_PAT.findall(str(row[srn_col] or ""))
+                raw_srn_cell = str(row[srn_col] or "")
+                srn_matches = _SRN_ANY_PAT.findall(raw_srn_cell)
+                if not srn_matches:
+                    collapsed = re.sub(r"[\s/]+", "", raw_srn_cell)
+                    srn_matches = _SRN_ANY_PAT.findall(collapsed)
                 if not srn_matches:
                     continue
                 row_dict: dict[str, str] = {}
@@ -773,18 +809,32 @@ def generate_search_questions(
             if ev_t:
                 _add(f"When is {ev_t}?", f"academic calendar holiday event {ev_t} {ev_d}", dept, sem, sec)
 
-    # 5. Private Student Records cues (CATEGORY-LEVEL ONLY — zero SRNs or student balances exposed!)
+    # 5. Private Student Records cues (CATEGORY + ACTUAL COLUMN HEADER cues — zero SRNs or personal values exposed!)
     if student_records:
         cats = sorted({r["record_category"] for r in student_records if r.get("record_category")})
+        col_headers: list[str] = []
+        seen_cols: set[str] = set()
+        skip_hdrs = {"sl", "sl.", "s.no", "sno", "sr no", "sr. no.", "student name", "name"}
+        for sr_row in student_records[:5]:
+            d = sr_row.get("data") or {}
+            if isinstance(d, dict):
+                for k in d.keys():
+                    kc = re.sub(r"\s+", " ", str(k or "")).strip()
+                    if kc and kc.lower() not in skip_hdrs and not kc.lower().startswith("column_") and kc.lower() not in seen_cols:
+                        seen_cols.add(kc.lower())
+                        col_headers.append(kc)
+        col_kw = " ".join(col_headers[:12])
         for c in cats:
             if c == "fees":
-                _add("What is my pending college fee?", f"pending fees balance due tuition payment {title}", dept, sem, sec, hint_type="student_record")
+                _add("What is my pending college fee?", f"pending fees balance due tuition payment {title} {col_kw}", dept, sem, sec, hint_type="student_record")
             elif c == "attendance":
-                _add("What is my attendance percentage?", f"attendance classes shortage percentage {title}", dept, sem, sec, hint_type="student_record")
+                _add("What is my attendance percentage?", f"attendance classes shortage percentage {title} {col_kw}", dept, sem, sec, hint_type="student_record")
             elif c == "marks":
-                _add("What are my internal marks or results?", f"marks cie ia results score grade {title}", dept, sem, sec, hint_type="student_record")
+                _add("What are my semester marks or results?", f"marks cie see ia results sgpa cgpa pass fail score grade {title} {col_kw}", dept, sem, sec, hint_type="student_record")
             else:
-                _add(f"Show my personal {c} details", f"{c} {title}", dept, sem, sec, hint_type="student_record")
+                _add(f"Show my personal {c} details in {title}", f"{c} {title} {col_kw}", dept, sem, sec, hint_type="student_record")
+        for col in col_headers[:8]:
+            _add(f"What is my {col} in {title}?", f"{title} {' '.join(cats)} {col} {col_kw}", dept, sem, sec, hint_type="student_record")
 
     # 6. Key-Value relationships & General headings cues (works for any unseen notice/circular/handbook)
     for rel in (scope.get("relationships") or [])[:12]:

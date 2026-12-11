@@ -460,20 +460,17 @@ def _try_private_student_records_fast_path(
     if not (wants_fee or wants_att or wants_marks or dynamic_matched):
         return None
 
-    if wants_fee or wants_att or wants_marks:
-        matched = [
-            r
-            for r in student_rows
-            if (
-                (wants_fee and "fee" in str(r.get("record_category") or "").lower())
-                or (wants_att and "att" in str(r.get("record_category") or "").lower())
-                or (wants_marks and any(k in str(r.get("record_category") or "").lower() for k in ("mark", "result", "grade")))
-            )
-        ] or dynamic_matched
-    else:
-        matched = dynamic_matched
+    matched = _filter_matching_student_records(q_norm, student_rows) or (
+        dynamic_matched if not (wants_fee or wants_att or wants_marks) else []
+    )
     if not matched:
-        matched = student_rows
+        if wants_fee or wants_att or wants_marks:
+            # Explicit fee/attendance/marks ask: only use strict filtered matches, never fall back to unrelated records
+            matched = _filter_matching_student_records(q_norm, student_rows)
+        elif _is_overview_personal_records_query(q_norm):
+            matched = student_rows
+    if not matched:
+        return None
 
     lines = [f"Verified personal record(s) for **{profile['full_name']}** (`{profile['srn']}`):"]
     refs: list[SourceReference] = []
@@ -689,6 +686,103 @@ def _try_universal_structured_fast_path(
     return None
 
 
+_PERSONAL_TOPIC_STOPWORDS = {
+    "what", "when", "where", "which", "whom", "whose", "will", "with", "from", "have",
+    "this", "that", "they", "them", "your", "mine", "show", "tell", "give", "find",
+    "check", "look", "know", "about", "today", "tomorrow", "yesterday", "please",
+    "help", "need", "want", "details", "detail", "info", "information", "record",
+    "records", "status", "student", "university", "college", "snpsu", "saptha",
+    "hey", "sem", "semester", "current", "latest", "here", "much", "many",
+}
+
+_PERSONAL_TOPIC_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("fee", "fees", "dues", "due", "pending", "balance", "challan", "tuition", "payment", "paid", "fine", "fines", "arrears", "arrear", "receipt"),
+        ("fee", "fees", "dues", "due", "pending", "balance", "challan", "tuition", "payment", "paid", "fine", "arrear", "amount", "receipt"),
+    ),
+    (
+        ("attendance", "attended", "absent", "shortage", "present", "bunk"),
+        ("att", "attendance", "attended", "absent", "shortage", "present", "held", "classes"),
+    ),
+    (
+        ("mark", "marks", "result", "results", "grade", "grades", "sgpa", "cgpa", "score", "scores", "backlog", "backlogs", "percentage", "transcript", "marksheet", "cie"),
+        ("mark", "result", "grade", "sgpa", "cgpa", "score", "backlog", "pass", "fail", "cie", "ia1", "ia2", "transcript", "performance", "credit", "semester"),
+    ),
+    (
+        ("proctor", "mentor", "advisor", "counsellor", "counselor", "guide"),
+        ("proctor", "mentor", "advisor", "counsellor", "counselor"),
+    ),
+    (
+        ("hostel", "mess", "warden", "roommate", "boarding"),
+        ("hostel", "mess", "warden", "boarding"),
+    ),
+    (
+        ("scholarship", "ssp", "nsp", "stipend", "concession", "waiver"),
+        ("scholarship", "ssp", "nsp", "stipend", "concession", "waiver"),
+    ),
+    (
+        ("bus pass", "bus", "transport", "route", "library", "book", "bonafide", "id card", "certificate"),
+        ("bus", "transport", "route", "library", "book", "bonafide", "id card", "certificate"),
+    ),
+)
+
+
+def _is_overview_personal_records_query(question: str) -> bool:
+    """Return True only when the student explicitly asks for a full overview of personal records."""
+    q_low = question.lower()
+    return any(
+        phrase in q_low
+        for phrase in (
+            "all my record",
+            "all personal record",
+            "all my personal",
+            "my personal record",
+            "my student record",
+            "personal records",
+            "student records",
+            "everything about me",
+        )
+    )
+
+
+def _filter_matching_student_records(
+    question: str,
+    student_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Filter SRN-locked private rows by topic group or dynamic column/title token overlap (no unrelated fallback)."""
+    if not student_rows:
+        return []
+    q_low = question.lower()
+    q_tokens = [
+        tok for tok in re.findall(r"[a-z0-9]{3,}", q_low) if tok not in _PERSONAL_TOPIC_STOPWORDS
+    ]
+    matched: list[dict[str, Any]] = []
+    for row in student_rows:
+        data_keys = " ".join(str(k) for k in (row.get("data") or {}).keys()) if isinstance(row.get("data"), dict) else ""
+        hay = (
+            f"{row.get('record_category') or ''} "
+            f"{row.get('title') or ''} "
+            f"{row.get('document_title') or ''} "
+            f"{data_keys}"
+        ).lower()
+        hay_tokens = set(re.findall(r"[a-z0-9]{3,}", hay))
+
+        # 1) Table-driven topic group matching (generalized across unseen titles/categories)
+        topic_hit = any(
+            any(re.search(rf"\b{re.escape(qc)}\b", q_low) for qc in q_cues)
+            and any(rc in hay for rc in r_cues)
+            for q_cues, r_cues in _PERSONAL_TOPIC_GROUPS
+        )
+        # 2) Dynamic token overlap on category/title/column headers for any future document type
+        token_hit = any(
+            tok in hay_tokens or (len(tok) >= 5 and any(ht.startswith(tok[:4]) for ht in hay_tokens))
+            for tok in q_tokens
+        )
+        if topic_hit or token_hit:
+            matched.append(row)
+    return matched
+
+
 def _build_cache_key(
     profile: dict[str, Any],
     universal_ctx: dict[str, Any],
@@ -807,15 +901,9 @@ def answer_question(
                 semester=int(profile["semester"]),
                 section=profile["section"],
             )
-    if student_private_rows and (
-        any(w in q_norm.lower() for w in ("fee", "fees", "dues", "pending", "attendance", "marks", "result", "hostel", "scholarship"))
-        or any(
-            tok in f"{r.get('record_category') or ''} {r.get('title') or ''} {r.get('document_title') or ''}".lower()
-            for r in student_private_rows
-            for tok in re.findall(r"[a-z]{4,}", q_norm.lower())
-        )
-    ):
-        universal_ctx["student_records"] = student_private_rows
+    matched_private = _filter_matching_student_records(q_norm, student_private_rows)
+    if matched_private:
+        universal_ctx["student_records"] = matched_private
 
     univ_fast = _try_universal_structured_fast_path(q_norm, profile, universal_ctx, settings.app_timezone)
     if univ_fast is not None:
@@ -829,7 +917,7 @@ def answer_question(
             ist_timestamp=tt_snapshot["ist_readable"],
         )
 
-    # Honest unavailable message when student explicitly asks for university/personal facts not found in published DB
+    # Honest unavailable message when student asks for specific university/personal facts not found in published DB
     q_low = q_norm.lower()
     asks_for_doc_facts = any(
         w in q_low
@@ -855,16 +943,58 @@ def answer_question(
             "scholarship",
             "hostel",
             "syllabus",
+            "result",
+            "results",
+            "marks",
+            "sgpa",
+            "cgpa",
+            "backlog",
+            "library",
+            "fine",
+            "bus pass",
+            "bonafide",
+            "id card",
+            "certificate",
         )
+    )
+    tt_relevant = bool(tt_rows) and any(
+        w in q_low
+        for w in (
+            "timetable",
+            "time table",
+            "class",
+            "classes",
+            "period",
+            "subject",
+            "faculty",
+            "teacher",
+            "teach",
+            "teaches",
+            "professor",
+            "classroom",
+            "room",
+            "lab",
+            "schedule",
+            "today",
+            "tomorrow",
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+        )
+    )
+    exam_relevant = bool(exam_rows) and any(
+        w in q_low for w in ("exam", "ia ", "ia-", "ia1", "ia2", "ia3", "internal", "seating", "seat", "hall", "invigilator")
     )
     if (
         asks_for_doc_facts
         and not universal_ctx.get("chunks")
         and not universal_ctx.get("records")
-        and not universal_ctx.get("search_hits")
         and not universal_ctx.get("student_records")
-        and not tt_rows
-        and not exam_rows
+        and not tt_relevant
+        and not exam_relevant
     ):
         return AskResponse(
             answer=(
