@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -163,9 +164,11 @@ def compute_exam_seating_snapshot(
     tomorrow_date = today_date + timedelta(days=1)
 
     sources_map: dict[str, dict[str, Any]] = {}
+    today_exams: list[dict[str, Any]] = []
     upcoming: list[dict[str, Any]] = []
     tomorrow_exams: list[dict[str, Any]] = []
     past_or_undated: list[dict[str, Any]] = []
+    by_date: dict[str, list[dict[str, Any]]] = {}
 
     for row in entries:
         doc_id = str(row.get("document_id") or "")
@@ -179,6 +182,9 @@ def compute_exam_seating_snapshot(
         raw_date = row.get("exam_date")
         if raw_date:
             d = date.fromisoformat(raw_date) if isinstance(raw_date, str) else raw_date
+            by_date.setdefault(d.isoformat(), []).append(row)
+            if d == today_date:
+                today_exams.append(row)
             if d == tomorrow_date:
                 tomorrow_exams.append(row)
             if d >= today_date:
@@ -191,9 +197,89 @@ def compute_exam_seating_snapshot(
     return {
         "has_seating": len(entries) > 0,
         "ist_readable": now.strftime("%A, %d %b %Y, %I:%M %p IST"),
+        "today_date": today_date.isoformat(),
+        "tomorrow_date": tomorrow_date.isoformat(),
+        "today": today_exams,
         "upcoming": upcoming,
         "tomorrow": tomorrow_exams,
+        "by_date": by_date,
         "all_entries": entries,
         "past_only": len(entries) > 0 and len(upcoming) == 0 and any(r.get("exam_date") for r in entries),
         "sources": list(sources_map.values()),
     }
+
+
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10,
+    "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_WEEKDAY_MAP: dict[str, int] = {
+    "monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "tues": 1,
+    "wednesday": 2, "wed": 2, "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
+    "friday": 4, "fri": 4, "saturday": 5, "sat": 5, "sunday": 6, "sun": 6,
+}
+
+
+def resolve_requested_calendar_date(
+    question: str,
+    tz_name: str = "Asia/Kolkata",
+    now_override: datetime | None = None,
+) -> tuple[date, str] | None:
+    """Resolve explicit or relative calendar date references in IST."""
+    q = re.sub(r"\s+", " ", (question or "").lower()).strip()
+    today_date = get_ist_now(tz_name, now_override).date()
+
+    if re.search(r"\btoday\b", q):
+        return today_date, f"Today ({today_date.strftime('%d %b %Y')})"
+    if re.search(r"\btomorrow\b", q):
+        tmrw = today_date + timedelta(days=1)
+        return tmrw, f"Tomorrow ({tmrw.strftime('%d %b %Y')})"
+    if re.search(r"\byesterday\b", q):
+        yest = today_date - timedelta(days=1)
+        return yest, f"Yesterday ({yest.strftime('%d %b %Y')})"
+
+    m_iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", q)
+    if m_iso:
+        try:
+            d = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+            return d, d.strftime("%d %b %Y")
+        except ValueError:
+            pass
+
+    m_dmy = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b", q)
+    if m_dmy:
+        try:
+            d = date(int(m_dmy.group(3)), int(m_dmy.group(2)), int(m_dmy.group(1)))
+            return d, d.strftime("%d %b %Y")
+        except ValueError:
+            pass
+
+    month_pat = "|".join(_MONTH_MAP.keys())
+    m_dm = re.search(rf"\b(\d{{1,2}})\s+({month_pat})(?:\s+(20\d{{2}}))?\b", q)
+    if m_dm:
+        try:
+            yr = int(m_dm.group(3)) if m_dm.group(3) else today_date.year
+            d = date(yr, _MONTH_MAP[m_dm.group(2)], int(m_dm.group(1)))
+            return d, d.strftime("%d %b %Y")
+        except ValueError:
+            pass
+
+    m_md = re.search(rf"\b({month_pat})\s+(\d{{1,2}})(?:\s*,?\s*(20\d{{2}}))?\b", q)
+    if m_md:
+        try:
+            yr = int(m_md.group(3)) if m_md.group(3) else today_date.year
+            d = date(yr, _MONTH_MAP[m_md.group(1)], int(m_md.group(2)))
+            return d, d.strftime("%d %b %Y")
+        except ValueError:
+            pass
+
+    for token, target_dow in _WEEKDAY_MAP.items():
+        if re.search(rf"\b{token}\b", q):
+            delta = (target_dow - today_date.weekday()) % 7
+            resolved = today_date + timedelta(days=delta)
+            return resolved, resolved.strftime("%A, %d %b %Y")
+
+    return None

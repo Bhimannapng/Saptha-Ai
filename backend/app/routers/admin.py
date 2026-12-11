@@ -8,16 +8,17 @@ import json
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel
 
-from app.config import Settings, UNIVERSAL_DOC_CATEGORIES, get_settings
+from app.config import Settings, UNIVERSAL_DOC_CATEGORIES, canonicalize_branch, canonicalize_section, get_settings
 from app.models import PublishDocumentRequest, ReviewUpdateRequest
 from app.security.auth import AuthenticatedUser, get_repo, require_admin
 from app.services.ai_engine import GeminiServiceError, normalize_hhmm
 from app.services.chat_service import clear_qa_cache
 from app.services.classifier import classify_document_deterministically
 from app.services.deterministic_records import (
+    _read_tabular_sheets,
     build_deterministic_universal_records,
     estimate_cloud_ai_cost,
     extract_academic_calendar_deterministically,
@@ -29,6 +30,13 @@ from app.services.file_parser import (
     DocumentValidationError,
     prepare_document_for_extraction,
     validate_upload_file,
+)
+from app.services.universal_intelligence import (
+    analyze_title_vs_content,
+    build_recommended_template_bytes,
+    extract_document_scope_and_entities,
+    extract_universal_structured_payloads,
+    generate_search_questions,
 )
 from app.services.xlsx_timetable_adapter import extract_timetable_deterministically
 
@@ -45,6 +53,40 @@ class SrnRuleUpdate(BaseModel):
 
 def _chunks_to_dicts(chunks: list[ChunkRecord]) -> list[dict[str, Any]]:
     return [dataclasses.asdict(c) for c in chunks]
+
+
+def _extract_tables_for_cloud(
+    file_type: str,
+    raw_bytes: bytes,
+    text_rep: str,
+    stored_tables: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect structured grid rows from stored tables, Excel/CSV workbooks, or Markdown tables."""
+    if stored_tables:
+        return list(stored_tables)
+    tables: list[dict[str, Any]] = []
+    if file_type in ("xlsx", "xls", "csv"):
+        for sheet_name, rows in _read_tabular_sheets(file_type, raw_bytes):
+            if rows:
+                tables.append({"source_sheet": sheet_name, "source_page": None, "start_row": 0, "rows": rows})
+        return tables
+    # Parse Markdown pipe tables emitted by python-docx / python-pptx parsers
+    cur_rows: list[list[str]] = []
+    for line in (text_rep or "").splitlines():
+        s = line.strip()
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if cells and all(re.fullmatch(r"-+", c or "-") for c in cells):
+                continue
+            if any(cells):
+                cur_rows.append(cells)
+        else:
+            if len(cur_rows) >= 2:
+                tables.append({"source_sheet": "Table", "source_page": None, "start_row": 0, "rows": cur_rows})
+            cur_rows = []
+    if len(cur_rows) >= 2:
+        tables.append({"source_sheet": "Table", "source_page": None, "start_row": 0, "rows": cur_rows})
+    return tables
 
 
 def _pending_cloud_ai_response(
@@ -128,6 +170,8 @@ def _run_extraction(
     exam_name_hint: str | None,
     allow_gemini_fallback: bool = False,
     stored_tables: list[dict[str, Any]] | None = None,
+    description: str | None = None,
+    academic_year_hint: str | None = None,
 ) -> dict[str, Any]:
     """Run deterministic-first pipeline; NEVER invoke Gemini silently unless allow_gemini_fallback=True."""
     total_in_tok = 0
@@ -175,19 +219,27 @@ def _run_extraction(
                 latency_ms=ocr_res.latency_ms,
             )
 
-        # 2. Analysing & Classifying (deterministic rules first; AI fallback only on explicit Admin opt-in)
+        # 2. Dual Title-vs-Content Understanding (Title treated strictly as hint; flag disagreements)
         repo.set_document_status(doc_id, "classifying", None)
+        dual = analyze_title_vs_content(
+            filename=filename,
+            title=title,
+            description=description,
+            content_text=parsed.text_representation,
+            requested_category=requested_category,
+        )
         decision = classify_document_deterministically(
             filename=filename,
             title=title,
             text_sample=parsed.text_representation,
             requested_category=requested_category,
         )
-        effective_category = decision.category
-        cls_confidence = decision.confidence
+        effective_category = dual["effective_category"] if dual["effective_category"] != "unclassified" else decision.category
+        cls_confidence = dual["classification_confidence"] if dual["effective_category"] != "unclassified" else decision.confidence
+        mismatch_warning: str | None = dual.get("mismatch_warning")
         precomputed_universal_ai = None
 
-        if requested_category == "auto" and decision.needs_ai_classification:
+        if requested_category == "auto" and effective_category == "unclassified" and decision.needs_ai_classification:
             if not allow_gemini_fallback:
                 repo.update_document_classification(doc_id, "unclassified", "low")
                 return _pending_cloud_ai_response(
@@ -219,19 +271,46 @@ def _run_extraction(
 
         repo.update_document_classification(doc_id, effective_category, cls_confidence)
 
-        # 3. Structuring & Validating Records (Deterministic first; Gemini ONLY when allow_gemini_fallback=True)
+        # 3. Scope, Entities & Intermediate Structured Conversion
         repo.set_document_status(doc_id, "structuring", None)
         chunk_dicts = _chunks_to_dicts(parsed.chunks)
+        cloud_tables = _extract_tables_for_cloud(parsed.file_type, raw_bytes, parsed.text_representation, stored_tables=stored_tables)
+        scope = extract_document_scope_and_entities(
+            title=title,
+            description=description,
+            raw_text=parsed.text_representation or "",
+            tables=cloud_tables,
+            chunks=chunk_dicts,
+            canonicalize_branch_fn=canonicalize_branch,
+            canonicalize_section_fn=canonicalize_section,
+            branch_hint=branch_hint,
+            semester_hint=semester_hint,
+            section_hint=section_hint,
+        )
+        if academic_year_hint and not scope.get("academic_year"):
+            scope["academic_year"] = academic_year_hint
+        eff_branch = scope.get("department") or branch_hint
+        eff_sem = scope.get("semester") or semester_hint
+        eff_sec = scope.get("section") or section_hint
 
         if effective_category == "timetable":
             det = extract_timetable_deterministically(
                 file_type=parsed.file_type,
                 data=raw_bytes,
-                branch_hint=branch_hint,
-                semester_hint=semester_hint,
-                section_hint=section_hint,
+                branch_hint=eff_branch,
+                semester_hint=eff_sem,
+                section_hint=eff_sec,
             )
             if det.handled and det.entries:
+                all_tt_warnings = list(det.warnings)
+                if mismatch_warning and mismatch_warning not in all_tt_warnings:
+                    all_tt_warnings.append(mismatch_warning)
+                sq = generate_search_questions(
+                    doc_category="timetable",
+                    title=title,
+                    scope=scope,
+                    timetable_entries=det.entries,
+                )
                 repo.set_document_status(doc_id, "validating_records", None)
                 summary = repo.save_timetable_extraction(
                     doc_id=doc_id,
@@ -240,14 +319,22 @@ def _run_extraction(
                     input_tokens=total_in_tok,
                     output_tokens=total_out_tok,
                     estimated_cost_usd=total_cost,
-                    warnings=det.warnings,
+                    warnings=all_tt_warnings,
                     entries=det.entries,
-                    fallback_semester=semester_hint or 1,
+                    fallback_semester=eff_sem or 1,
                     chunks=chunk_dicts,
                     summary_text=(
                         f"Deterministically extracted {len(det.entries)} slots across "
                         f"{len(det.sections_detected)} section(s) from {det.sheets_inspected} worksheet(s)."
                     ),
+                    search_questions=sq,
+                    mismatch_warning=mismatch_warning,
+                    structured_payload=scope,
+                    department=eff_branch,
+                    semester=eff_sem,
+                    section=eff_sec,
+                    academic_year=scope.get("academic_year"),
+                    effective_date=scope.get("effective_date"),
                 )
                 return {
                     **summary,
@@ -256,7 +343,7 @@ def _run_extraction(
                     "sheets_inspected": det.sheets_inspected,
                     "sections_detected": det.sections_detected,
                     "model_used": "deterministic_openpyxl",
-                    "warnings": det.warnings,
+                    "warnings": all_tt_warnings,
                 }
 
             if not allow_gemini_fallback:
@@ -337,6 +424,14 @@ def _run_extraction(
                 warnings_out=seating_warnings,
             )
             if det_ex:
+                if mismatch_warning and mismatch_warning not in seating_warnings:
+                    seating_warnings.append(mismatch_warning)
+                sq = generate_search_questions(
+                    doc_category="exam_seating",
+                    title=title,
+                    scope=scope,
+                    exam_seating_entries=det_ex,
+                )
                 repo.set_document_status(doc_id, "validating_records", None)
                 summary = repo.save_exam_seating_extraction(
                     doc_id=doc_id,
@@ -349,6 +444,14 @@ def _run_extraction(
                     entries=det_ex,
                     chunks=chunk_dicts,
                     summary_text=f"Deterministically extracted {len(det_ex)} SRN seating assignment(s) with 0 AI tokens.",
+                    search_questions=sq,
+                    mismatch_warning=mismatch_warning,
+                    structured_payload=scope,
+                    department=eff_branch,
+                    semester=eff_sem,
+                    section=eff_sec,
+                    academic_year=scope.get("academic_year"),
+                    effective_date=scope.get("effective_date"),
                 )
                 return {
                     **summary,
@@ -472,13 +575,24 @@ def _run_extraction(
 
         if effective_category == "academic_calendar" and not allow_gemini_fallback and precomputed_universal_ai is None:
             cal_entries = extract_academic_calendar_deterministically(chunk_dicts)
-            u_recs = build_deterministic_universal_records(
+            ext_payload = extract_universal_structured_payloads(
                 doc_category=effective_category,
                 title=title,
+                filename=filename,
+                tables=cloud_tables,
                 chunks=chunk_dicts,
-                branch_hint=branch_hint,
-                semester_hint=semester_hint,
-                section_hint=section_hint,
+                raw_text=parsed.text_representation or "",
+                scope=scope,
+                canonicalize_branch_fn=canonicalize_branch,
+                canonicalize_section_fn=canonicalize_section,
+            )
+            cal_warnings = [mismatch_warning] if mismatch_warning else []
+            sq = generate_search_questions(
+                doc_category=effective_category,
+                title=title,
+                scope=scope,
+                calendar_entries=cal_entries,
+                universal_records=ext_payload["universal_records"],
             )
             summary = repo.save_local_ingest_extraction(
                 doc_id=doc_id,
@@ -492,15 +606,23 @@ def _run_extraction(
                 ocr_chars=0,
                 ocr_confidence_avg=None,
                 unreadable_sections=[],
-                extracted_tables=[],
+                extracted_tables=cloud_tables[:25],
                 raw_extracted_text=parsed.text_representation or "",
                 processing_duration_ms=0,
-                warnings=[],
+                warnings=cal_warnings,
                 timetable_entries=[],
                 exam_seating_entries=[],
                 academic_calendar_entries=cal_entries,
-                universal_records=u_recs,
+                universal_records=ext_payload["universal_records"],
                 chunks=chunk_dicts,
+                search_questions=sq,
+                mismatch_warning=mismatch_warning,
+                structured_payload=scope,
+                department=eff_branch,
+                semester=eff_sem,
+                section=eff_sec,
+                academic_year=scope.get("academic_year"),
+                effective_date=scope.get("effective_date"),
             )
             cost_info = estimate_cloud_ai_cost(
                 settings.gemini_extraction_model,
@@ -513,7 +635,7 @@ def _run_extraction(
                 "detected_category": effective_category,
                 "extraction_mode": "deterministic",
                 "model_used": "deterministic_cloud_parser",
-                "warnings": [],
+                "warnings": cal_warnings,
                 "gemini_recommendation": {
                     "recommended": False,
                     "reason": "Extracted locally in cloud parser without Gemini tokens. Optional Cloud Gemini Fallback remains available if needed.",
@@ -521,15 +643,35 @@ def _run_extraction(
                 },
             }
 
-        # General Universal Documents (notices, circulars, syllabi, notes, assignments, etc.)
+        # General & Specialized Universal Documents (proctor_directory, faculty_info, exam_document, fee_rules, notices, syllabi, private SRN sheets)
         if not allow_gemini_fallback and precomputed_universal_ai is None:
-            u_recs = build_deterministic_universal_records(
+            ext_payload = extract_universal_structured_payloads(
                 doc_category=effective_category,
                 title=title,
+                filename=filename,
+                tables=cloud_tables,
                 chunks=chunk_dicts,
-                branch_hint=branch_hint,
-                semester_hint=semester_hint,
-                section_hint=section_hint,
+                raw_text=parsed.text_representation or "",
+                scope=scope,
+                canonicalize_branch_fn=canonicalize_branch,
+                canonicalize_section_fn=canonicalize_section,
+            )
+            u_recs = ext_payload["universal_records"]
+            stu_recs = ext_payload["student_records"]
+            safe_chunks = ext_payload["safe_chunks"] if ext_payload["contains_private_srn_table"] else chunk_dicts
+            univ_warnings: list[str] = []
+            if mismatch_warning:
+                univ_warnings.append(mismatch_warning)
+            if ext_payload["contains_private_srn_table"] and stu_recs:
+                univ_warnings.append(
+                    f"Detected {len(stu_recs)} private per-SRN row(s); locked to individual student SRNs and hidden from shared public search."
+                )
+            sq = generate_search_questions(
+                doc_category=effective_category,
+                title=title,
+                scope=scope,
+                universal_records=u_recs,
+                student_records=stu_recs,
             )
             repo.set_document_status(doc_id, "validating_records", None)
             summary = repo.save_universal_extraction(
@@ -537,14 +679,23 @@ def _run_extraction(
                 version_id=version_id,
                 doc_category=effective_category,
                 classification_confidence=cls_confidence,
-                summary_text=f"Deterministically extracted {len(chunk_dicts)} searchable section(s) from {filename} with 0 AI tokens.",
+                summary_text=f"Deterministically extracted {len(u_recs)} structured record(s) and {len(stu_recs)} SRN-locked record(s) with 0 AI tokens.",
                 model_used="deterministic_cloud_parser",
                 input_tokens=total_in_tok,
                 output_tokens=total_out_tok,
                 estimated_cost_usd=total_cost,
-                warnings=[],
+                warnings=univ_warnings,
                 records=u_recs,
-                chunks=chunk_dicts,
+                chunks=safe_chunks,
+                student_records=stu_recs,
+                search_questions=sq,
+                mismatch_warning=mismatch_warning,
+                structured_payload=scope,
+                department=eff_branch,
+                semester=eff_sem,
+                section=eff_sec,
+                academic_year=scope.get("academic_year"),
+                effective_date=scope.get("effective_date"),
             )
             cost_info = estimate_cloud_ai_cost(
                 settings.gemini_extraction_model,
@@ -557,7 +708,7 @@ def _run_extraction(
                 "detected_category": effective_category,
                 "extraction_mode": "deterministic",
                 "model_used": "deterministic_cloud_parser",
-                "warnings": [],
+                "warnings": univ_warnings,
                 "gemini_recommendation": {
                     "recommended": False,
                     "reason": "Readable document extracted deterministically (0 AI tokens). Optional Cloud Gemini Fallback is available for deeper semantic structuring.",
@@ -590,6 +741,12 @@ def _run_extraction(
             estimated_cost_usd=analysis_res.estimated_cost_usd,
             latency_ms=analysis_res.latency_ms,
         )
+        sq_ai = generate_search_questions(
+            doc_category=effective_category,
+            title=title,
+            scope=scope,
+            universal_records=records,
+        )
         repo.set_document_status(doc_id, "validating_records", None)
         summary = repo.save_universal_extraction(
             doc_id=doc_id,
@@ -601,9 +758,17 @@ def _run_extraction(
             input_tokens=total_in_tok + analysis_res.input_tokens,
             output_tokens=total_out_tok + analysis_res.output_tokens,
             estimated_cost_usd=total_cost + analysis_res.estimated_cost_usd,
-            warnings=analyzed.warnings,
+            warnings=analyzed.warnings + ([mismatch_warning] if mismatch_warning else []),
             records=records,
             chunks=chunk_dicts,
+            search_questions=sq_ai,
+            mismatch_warning=mismatch_warning,
+            structured_payload=scope,
+            department=eff_branch,
+            semester=eff_sem,
+            section=eff_sec,
+            academic_year=scope.get("academic_year"),
+            effective_date=scope.get("effective_date"),
         )
         return {
             **summary,
@@ -621,6 +786,21 @@ def _run_extraction(
     except Exception as exc:
         repo.set_document_status(doc_id, "failed", f"Processing error: {type(exc).__name__}")
         raise
+
+
+@router.get("/template")
+def download_recommended_template(
+    format: str = Query(default="xlsx"),
+    _admin: AuthenticatedUser = Depends(require_admin),
+) -> Response:
+    """Download optional reusable Excel or Word university document template."""
+    fmt_clean = "docx" if format.lower().strip() == "docx" else "xlsx"
+    data, mime, filename = build_recommended_template_bytes(fmt=fmt_clean)
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/documents")
@@ -642,9 +822,11 @@ async def upload_and_extract_document(
     file: UploadFile = File(...),
     doc_category: str = Form(default="auto"),
     title: str = Form(...),
+    description: str | None = Form(default=None),
     branch_hint: str | None = Form(default=None),
     semester_hint: int | None = Form(default=None),
     section_hint: str | None = Form(default=None),
+    academic_year_hint: str | None = Form(default=None),
     exam_name_hint: str | None = Form(default=None),
     allow_duplicate: bool = Form(default=False),
     allow_gemini_fallback: bool = Form(default=False),
@@ -683,6 +865,7 @@ async def upload_and_extract_document(
                 },
             }
 
+    clean_desc = " ".join((description or "").split()) or None
     initial_cat = "unclassified" if doc_category == "auto" else doc_category
     doc_rec = repo.create_document_record(
         doc_category=initial_cat,
@@ -695,6 +878,11 @@ async def upload_and_extract_document(
         file_bytes=raw_bytes,
         file_format=parsed.file_type,
         processing_source="cloud",
+        description=clean_desc,
+        department=branch_hint,
+        semester=semester_hint,
+        section=section_hint,
+        academic_year=academic_year_hint,
     )
     repo.log_admin_action(
         admin_uid=admin.firebase_uid,
@@ -728,6 +916,8 @@ async def upload_and_extract_document(
         section_hint=section_hint,
         exam_name_hint=exam_name_hint,
         allow_gemini_fallback=allow_gemini_fallback,
+        description=clean_desc,
+        academic_year_hint=academic_year_hint,
     )
     return {"document": repo.get_document_detail(doc_rec["id"]), "extraction": extraction}
 
@@ -737,6 +927,7 @@ async def ingest_local_processed_document(
     file: UploadFile = File(...),
     extraction_json: str = Form(...),
     title: str = Form(...),
+    description: str | None = Form(default=None),
     allow_duplicate: bool = Form(default=False),
     admin: AuthenticatedUser = Depends(require_admin),
     settings: Settings = Depends(get_settings),
@@ -789,6 +980,7 @@ async def ingest_local_processed_document(
         doc_category = "unclassified"
     processing_source = str(payload.get("processing_source") or "local_mac")
 
+    clean_desc = " ".join((description or payload.get("description") or "").split()) or None
     doc_rec = repo.create_document_record(
         doc_category=doc_category,
         title=clean_title,
@@ -800,6 +992,11 @@ async def ingest_local_processed_document(
         file_bytes=raw_bytes,
         file_format=file_type,
         processing_source=processing_source,
+        description=clean_desc,
+        department=payload.get("department"),
+        semester=payload.get("semester"),
+        section=payload.get("section"),
+        academic_year=payload.get("academic_year"),
     )
 
     summary = repo.save_local_ingest_extraction(
@@ -824,6 +1021,15 @@ async def ingest_local_processed_document(
         universal_records=list(payload.get("universal_records") or []),
         chunks=list(payload.get("chunks") or []),
         ocr_engine_used=payload.get("ocr_engine_used"),
+        student_records=list(payload.get("student_records") or []),
+        search_questions=list(payload.get("search_questions") or []),
+        mismatch_warning=payload.get("mismatch_warning"),
+        structured_payload=dict(payload.get("structured_payload") or {}),
+        department=payload.get("department"),
+        semester=payload.get("semester"),
+        section=payload.get("section"),
+        academic_year=payload.get("academic_year"),
+        effective_date=payload.get("effective_date"),
     )
 
     repo.log_admin_action(
@@ -1005,6 +1211,14 @@ def save_document_review(
             if payload.academic_calendar_entries is not None
             else None
         ),
+        student_records=[e.model_dump() for e in payload.student_records] if payload.student_records is not None else None,
+        search_questions=[e.model_dump() for e in payload.search_questions] if payload.search_questions is not None else None,
+        description=payload.description,
+        department=payload.department,
+        semester=payload.semester,
+        section=payload.section,
+        academic_year=payload.academic_year,
+        effective_date=payload.effective_date.isoformat() if payload.effective_date else None,
     )
     repo.log_admin_action(
         admin_uid=admin.firebase_uid,
@@ -1013,6 +1227,94 @@ def save_document_review(
         target_id=doc_id,
     )
     return repo.get_document_detail(doc_id)
+
+
+@router.post("/documents/{doc_id}/approve")
+def approve_document(
+    doc_id: str,
+    admin: AuthenticatedUser = Depends(require_admin),
+    repo: Any = Depends(get_repo),
+) -> dict[str, Any]:
+    """Formally mark reviewed extraction as Approved prior to or alongside publishing."""
+    try:
+        res = repo.approve_document(doc_id=doc_id, admin_user_id=admin.user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    repo.log_admin_action(
+        admin_uid=admin.firebase_uid,
+        admin_email=admin.email,
+        action="APPROVE_DOCUMENT",
+        target_id=doc_id,
+    )
+    return {"approved": res, "document": repo.get_document_detail(doc_id)}
+
+
+@router.post("/documents/{doc_id}/archive")
+def archive_document(
+    doc_id: str,
+    admin: AuthenticatedUser = Depends(require_admin),
+    repo: Any = Depends(get_repo),
+) -> dict[str, Any]:
+    """Archive a document safely so students no longer receive its records while keeping version history."""
+    try:
+        res = repo.archive_document(doc_id=doc_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    clear_qa_cache()
+    repo.log_admin_action(
+        admin_uid=admin.firebase_uid,
+        admin_email=admin.email,
+        action="ARCHIVE_DOCUMENT",
+        target_id=doc_id,
+    )
+    return {"archived": res, "document": repo.get_document_detail(doc_id)}
+
+
+@router.post("/documents/{doc_id}/replace")
+async def replace_document_with_new_version(
+    doc_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    title: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    doc_category: str = Form(default="auto"),
+    allow_gemini_fallback: bool = Form(default=False),
+    admin: AuthenticatedUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+    repo: Any = Depends(get_repo),
+) -> dict[str, Any]:
+    """Archive existing document safely and upload/extract its replacement cleanly."""
+    old_doc = repo.get_document_detail(doc_id)
+    if not old_doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    res = await upload_and_extract_document(
+        request=request,
+        file=file,
+        doc_category=doc_category if doc_category != "auto" else (old_doc.get("doc_category") or "auto"),
+        title=title or old_doc["title"],
+        description=description if description is not None else old_doc.get("description"),
+        branch_hint=old_doc.get("department"),
+        semester_hint=old_doc.get("semester"),
+        section_hint=old_doc.get("section"),
+        academic_year_hint=old_doc.get("academic_year"),
+        exam_name_hint=None,
+        allow_duplicate=True,
+        allow_gemini_fallback=allow_gemini_fallback,
+        admin=admin,
+        settings=settings,
+        repo=repo,
+    )
+    repo.archive_document(doc_id)
+    clear_qa_cache()
+    repo.log_admin_action(
+        admin_uid=admin.firebase_uid,
+        admin_email=admin.email,
+        action="REPLACE_DOCUMENT",
+        target_id=doc_id,
+        details={"new_document_id": res["document"]["id"]},
+    )
+    return res
 
 
 @router.post("/documents/{doc_id}/publish")

@@ -2,6 +2,27 @@
 
 All notable changes to **Saptha AI** are documented in this file.
 
+## [0.6.0] - 2026-12-11
+### Added
+- **Unified Admin `Document Management` Workspace (`frontend/src/components/AdminDashboard.tsx`, `api.ts`, `types.ts`, `localProcessor.ts`):** Consolidated separate Timetable / Exam Seating / Universal upload tabs and cards into a single Document Management upload form (Title, optional Description, optional Category auto-detect, optional Scope hints, downloadable `.xlsx` / `.docx` Recommended Templates via `GET /api/admin/template`) paired with a unified Category-Filtered Document Library (`Review`, `Approve`, `Publish Live`, `Replace`, `Archive`, `Reprocess`, `Delete`).
+- **Universal Document Understanding & Type-Specific Schemas (`backend/app/services/universal_intelligence.py`, `local_processor/app/universal_intelligence.py`, `classifier.py`, `extractor.py`, `admin.py`):**
+  - Dual Title/Description vs Content verification (`analyze_title_vs_content`), flagging category disagreements as `needs_review` (`mismatch_warning`).
+  - Automatic scope, heading, entity (emails, phones, dates, subject codes, rooms, monetary amounts), and key-value relationship extraction stored in `uploaded_documents.structured_payload`.
+  - Extensible schemas for `proctor_directory`, `faculty_info` (Faculty Directory), `exam_document`, `fee_rules`, and SRN-locked private `student_records` (routing per-SRN fee/attendance/marks tables into `student_records` while stripping raw PII/balances from shared `document_chunks`).
+  - Fact-only natural-language search variation generator (`generate_search_questions`) persisted in `document_search_index` (`TSVECTOR` + GIN + `pg_trgm`).
+  - Lifecycle API endpoints: `POST /api/admin/documents/{doc_id}/approve`, `POST /api/admin/documents/{doc_id}/archive`, `POST /api/admin/documents/{doc_id}/replace`, and `GET /api/admin/template?format=xlsx|docx`.
+- **4-Layer Hybrid Student Search & Typo/Date Engine (`backend/app/services/chat_service.py`, `domain_guard.py`, `schedule_engine.py`, `db.py`, `ai_engine.py`):**
+  - Typo/shorthand normalizer (`tomor`/`tmrw` -> `tomorrow`, `tdy` -> `today`, `syllbus` -> `syllabus`, `procter` -> `proctor`, plus dynamic timetable subject acronym expansion).
+  - Pre-DB greeting fast exit and auto-learning topic cues from published titles/`document_search_index` (filtered with stopwords so temporal words never unlock cricket/weather off-topic queries).
+  - Strict IST calendar date & subject filter for Exam Seating (`resolve_requested_calendar_date` + `by_date` lookup cleanly separating `"today ia seating"` vs `"tomor ia seatng"`) and Academic Calendar holiday date queries.
+  - Zero-token deterministic lookups for SRN-locked private `student_records`, section/SRN-scoped `proctor_directory`, and `faculty_info`.
+  - Multi-signal PostgreSQL search (`pg_trgm` `word_similarity` + OR `to_tsquery` FTS + category/branch/semester priority boosts) and IST-date / SRN-aware TTL response caching.
+
+### Changed & Fixed
+- Prevented bare SRN tokens in non-seating tables (such as `Pending Tuition Fees` spreadsheets) from causing accidental classification as `exam_seating`.
+- Fixed Proctor section canonicalization so spaced section strings (`"CSE 04"`) normalize cleanly to `"CSE04"` without dropping numeric suffixes, and unified `student_records` JSONB `data` lookup across `universal_intelligence.py`, `db.py`, `chat_service.py`, and React Admin Review.
+- Enabled `pg_trgm` extension and trigram GIN indexes (`idx_doc_search_trgm`, `idx_doc_chunks_trgm`, `idx_univ_records_trgm`) non-destructively in Neon PostgreSQL (`16` total tables).
+
 ## [0.5.0] - 2026-12-11
 ### Added
 - **Universal Self-Adapting Exam Seating Extractor (`local_processor/app/structured_mappers.py`, `backend/app/services/deterministic_records.py`):** Added `_extract_exam_banner_metadata`, dynamic header scanner (`rows 0..15`), cross-page column/banner inheritance for headerless continuation tables, content-inferred column mapping, SRN range expansion, `Count` audit warnings, near-miss typo detection (`255UUBECS1624`), subject-code exclusion, and multi-line room-block plain-text fallback.

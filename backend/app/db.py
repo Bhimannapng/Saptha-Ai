@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, time, timezone
@@ -314,6 +315,94 @@ SCHEMA_DDL: list[str] = [
     ON university_records (is_active, doc_category, branch, semester);
     """,
     """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS description TEXT;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS department TEXT;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS semester INTEGER;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS section TEXT;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS academic_year TEXT;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS effective_date DATE;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS mismatch_warning TEXT;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS structured_payload JSONB NOT NULL DEFAULT '{}'::jsonb;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS approved_by UUID;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+    """,
+    """
+    ALTER TABLE uploaded_documents ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+    """,
+    """
+    ALTER TABLE university_records ADD COLUMN IF NOT EXISTS academic_year TEXT;
+    """,
+    """
+    ALTER TABLE university_records ADD COLUMN IF NOT EXISTS entities JSONB NOT NULL DEFAULT '{}'::jsonb;
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS student_records (
+        id UUID PRIMARY KEY,
+        version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+        srn TEXT NOT NULL,
+        record_category TEXT NOT NULL DEFAULT 'general',
+        title TEXT NOT NULL,
+        data JSONB NOT NULL DEFAULT '{}'::jsonb,
+        as_of_date DATE,
+        source_sheet TEXT,
+        source_row INTEGER,
+        source_cell TEXT,
+        confidence TEXT NOT NULL DEFAULT 'high',
+        needs_review BOOLEAN NOT NULL DEFAULT FALSE,
+        review_note TEXT,
+        is_active BOOLEAN NOT NULL DEFAULT FALSE
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_student_records_srn_active
+    ON student_records (is_active, srn, record_category);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS document_search_index (
+        id UUID PRIMARY KEY,
+        document_id UUID NOT NULL REFERENCES uploaded_documents(id) ON DELETE CASCADE,
+        version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+        doc_category TEXT NOT NULL,
+        branch TEXT,
+        semester INTEGER,
+        section TEXT,
+        question_text TEXT NOT NULL,
+        keywords_text TEXT NOT NULL DEFAULT '',
+        answer_hint_type TEXT NOT NULL DEFAULT 'structured_record',
+        target_record_id TEXT,
+        search_vector TSVECTOR GENERATED ALWAYS AS (
+            to_tsvector('english', coalesce(question_text, '') || ' ' || coalesce(keywords_text, ''))
+        ) STORED,
+        is_active BOOLEAN NOT NULL DEFAULT FALSE
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_doc_search_active
+    ON document_search_index (is_active, doc_category, branch, semester, section);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_doc_search_fts
+    ON document_search_index USING GIN (search_vector);
+    """,
+    """
     CREATE TABLE IF NOT EXISTS ai_usage_logs (
         id UUID PRIMARY KEY,
         user_id UUID REFERENCES users(id) ON DELETE SET NULL,
@@ -447,6 +536,36 @@ _CHUNK_UNNEST_COLS: list[tuple[str, str]] = [
     ("ocr_confidence", "double precision"),
     ("chunk_text", "text"),
     ("is_active", "boolean"),
+]
+
+_STUDENT_RECORD_UNNEST_COLS: list[tuple[str, str]] = [
+    ("id", "uuid"),
+    ("version_id", "uuid"),
+    ("srn", "text"),
+    ("record_category", "text"),
+    ("title", "text"),
+    ("data", "jsonb"),
+    ("as_of_date", "date"),
+    ("source_sheet", "text"),
+    ("source_row", "integer"),
+    ("source_cell", "text"),
+    ("confidence", "text"),
+    ("needs_review", "boolean"),
+    ("review_note", "text"),
+]
+
+_SEARCH_INDEX_UNNEST_COLS: list[tuple[str, str]] = [
+    ("id", "uuid"),
+    ("document_id", "uuid"),
+    ("version_id", "uuid"),
+    ("doc_category", "text"),
+    ("branch", "text"),
+    ("semester", "integer"),
+    ("section", "text"),
+    ("question_text", "text"),
+    ("keywords_text", "text"),
+    ("answer_hint_type", "text"),
+    ("target_record_id", "text"),
 ]
 
 
@@ -589,6 +708,19 @@ class DatabaseManager:
         with self.connection() as conn:
             for ddl in SCHEMA_DDL:
                 conn.execute(ddl)
+            # Enable pg_trgm + trigram GIN indexes safely without aborting if restricted in custom PG envs.
+            for trgm_ddl in (
+                "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+                "CREATE INDEX IF NOT EXISTS idx_doc_search_trgm ON document_search_index USING GIN (question_text gin_trgm_ops)",
+                "CREATE INDEX IF NOT EXISTS idx_doc_chunks_trgm ON document_chunks USING GIN (chunk_text gin_trgm_ops)",
+                "CREATE INDEX IF NOT EXISTS idx_univ_records_trgm ON university_records USING GIN (title gin_trgm_ops)",
+            ):
+                try:
+                    conn.execute("SAVEPOINT sp_trgm")
+                    conn.execute(trgm_ddl)
+                    conn.execute("RELEASE SAVEPOINT sp_trgm")
+                except Exception:
+                    conn.execute("ROLLBACK TO SAVEPOINT sp_trgm")
             defaults = {
                 "srn_regex": {"pattern": self._default_srn_regex},
                 "academic_catalog": {
@@ -735,7 +867,8 @@ class PostgresRepository:
                        v.id AS version_id, v.version_number, v.is_active AS is_published
                 FROM uploaded_documents d
                 LEFT JOIN document_versions v ON v.document_id = d.id
-                WHERE d.sha256_hash = %s AND d.status IN ('review_ready', 'published')
+                WHERE d.sha256_hash = %s
+                  AND d.status IN ('extraction_completed', 'needs_review', 'review_ready', 'approved', 'published')
                 ORDER BY d.created_at DESC
                 LIMIT 1
                 """,
@@ -755,6 +888,11 @@ class PostgresRepository:
         file_bytes: bytes,
         file_format: str | None = None,
         processing_source: str = "cloud",
+        description: str | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
     ) -> dict[str, Any]:
         """Create document metadata, initial version row, and store original binary via provider-independent StorageService."""
         doc_id = str(uuid.uuid4())
@@ -773,12 +911,14 @@ class PostgresRepository:
             doc_row = conn.execute(
                 """
                 INSERT INTO uploaded_documents (
-                    id, doc_category, title, original_filename, mime_type, file_format,
+                    id, doc_category, title, description, department, semester, section, academic_year,
+                    original_filename, mime_type, file_format,
                     file_size_bytes, sha256_hash, storage_provider, storage_key,
                     processing_source, status, uploaded_by
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'uploaded', %s)
-                RETURNING id, doc_category, title, original_filename, mime_type, file_format,
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'uploaded', %s)
+                RETURNING id, doc_category, title, description, department, semester, section, academic_year,
+                          original_filename, mime_type, file_format,
                           storage_provider, storage_key, processing_source,
                           file_size_bytes, sha256_hash, status, error_message, created_at, updated_at
                 """,
@@ -786,6 +926,11 @@ class PostgresRepository:
                     doc_id,
                     doc_category,
                     title,
+                    description,
+                    canonicalize_branch(department) if department else None,
+                    semester,
+                    canonicalize_section(section, branch=department) if section else None,
+                    academic_year,
                     original_filename,
                     mime_type,
                     file_format,
@@ -883,6 +1028,146 @@ class PostgresRepository:
                 _bulk_insert_unnest(cur, "document_chunks", _CHUNK_UNNEST_COLS, params)
         return len(params)
 
+    def _insert_student_records_in_tx(
+        self,
+        conn: Any,
+        version_id: str,
+        records: list[dict[str, Any]] | None,
+        is_active: bool = False,
+    ) -> tuple[int, int]:
+        """Store SRN-locked private student records (fees, marks, attendance, etc.) via UNNEST."""
+        conn.execute("DELETE FROM student_records WHERE version_id = %s", (version_id,))
+        flagged = 0
+        params: list[tuple[Any, ...]] = []
+        for r in records or []:
+            srn = (r.get("srn") or "").replace(" ", "").upper()
+            if not srn:
+                continue
+            if r.get("needs_review"):
+                flagged += 1
+            as_of = r.get("as_of_date") or None
+            if hasattr(as_of, "isoformat"):
+                as_of = as_of.isoformat()
+            params.append((
+                str(r.get("id") or uuid.uuid4()),
+                version_id,
+                srn,
+                (r.get("record_category") or "general")[:80],
+                (r.get("title") or "Student Record")[:240],
+                json.dumps(r.get("data") or {}),
+                as_of,
+                r.get("source_sheet"),
+                r.get("source_row"),
+                r.get("source_cell"),
+                r.get("confidence") or "high",
+                bool(r.get("needs_review", False)),
+                r.get("review_note"),
+            ))
+        if params:
+            with conn.cursor() as cur:
+                _bulk_insert_unnest(
+                    cur,
+                    "student_records",
+                    _STUDENT_RECORD_UNNEST_COLS,
+                    params,
+                    trailing_const={"is_active": "TRUE" if is_active else "FALSE"},
+                )
+        return len(params), flagged
+
+    def _insert_search_index_in_tx(
+        self,
+        conn: Any,
+        doc_id: str,
+        version_id: str,
+        doc_category: str,
+        search_questions: list[dict[str, Any]] | None,
+        is_active: bool = False,
+    ) -> int:
+        """Store deduplicated auto-generated natural-language search questions via UNNEST."""
+        conn.execute("DELETE FROM document_search_index WHERE version_id = %s", (version_id,))
+        params: list[tuple[Any, ...]] = []
+        seen_q: set[str] = set()
+        for q in search_questions or []:
+            q_text = " ".join(str(q.get("question_text") or "").split())
+            if len(q_text) < 4:
+                continue
+            q_key = q_text.lower()
+            if q_key in seen_q:
+                continue
+            seen_q.add(q_key)
+            branch = canonicalize_branch(q.get("branch")) if q.get("branch") else None
+            section = canonicalize_section(q.get("section"), branch=branch) if q.get("section") else None
+            params.append((
+                str(q.get("id") or uuid.uuid4()),
+                doc_id,
+                version_id,
+                q.get("doc_category") or doc_category,
+                branch,
+                int(q["semester"]) if q.get("semester") else None,
+                section,
+                q_text[:320],
+                " ".join(str(q.get("keywords_text") or "").split())[:500],
+                q.get("answer_hint_type") or "structured_record",
+                str(q["target_record_id"]) if q.get("target_record_id") else None,
+            ))
+        if params:
+            with conn.cursor() as cur:
+                _bulk_insert_unnest(
+                    cur,
+                    "document_search_index",
+                    _SEARCH_INDEX_UNNEST_COLS,
+                    params,
+                    trailing_const={"is_active": "TRUE" if is_active else "FALSE"},
+                )
+        return len(params)
+
+    def _apply_universal_doc_metadata_in_tx(
+        self,
+        conn: Any,
+        doc_id: str,
+        description: str | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist universal document scope, mismatch warning, and envelope payload cleanly."""
+        canon_dept = canonicalize_branch(department) if department else None
+        canon_sec = canonicalize_section(section, branch=canon_dept) if section else None
+        conn.execute(
+            """
+            UPDATE uploaded_documents
+            SET description = COALESCE(%s, description),
+                department = COALESCE(%s, department),
+                semester = COALESCE(%s, semester),
+                section = COALESCE(%s, section),
+                academic_year = COALESCE(%s, academic_year),
+                effective_date = COALESCE(%s::date, effective_date),
+                mismatch_warning = %s,
+                structured_payload = CASE
+                    WHEN %s::jsonb <> '{}'::jsonb THEN %s::jsonb
+                    ELSE structured_payload
+                END,
+                updated_at = NOW()
+            WHERE id = %s
+            """,
+            (
+                description,
+                canon_dept,
+                semester,
+                canon_sec,
+                academic_year,
+                effective_date,
+                mismatch_warning,
+                json.dumps(structured_payload or {}),
+                json.dumps(structured_payload or {}),
+                doc_id,
+            ),
+        )
+
     def save_timetable_extraction(
         self,
         doc_id: str,
@@ -896,6 +1181,14 @@ class PostgresRepository:
         fallback_semester: int = 1,
         chunks: list[dict[str, Any]] | None = None,
         summary_text: str | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         """Batch-store deduplicated draft timetable rows, optional chunks, and processing telemetry."""
         seen: set[tuple[Any, ...]] = set()
@@ -969,13 +1262,26 @@ class PostgresRepository:
             conn.execute(
                 """
                 UPDATE uploaded_documents
-                SET status = 'review_ready',
+                SET status = %s,
                     summary_text = COALESCE(%s, summary_text),
                     error_message = NULL,
                     updated_at = NOW()
                 WHERE id = %s
                 """,
-                (summary_text, doc_id),
+                ("needs_review" if mismatch_warning else "review_ready", summary_text, doc_id),
+            )
+            if search_questions is not None:
+                self._insert_search_index_in_tx(conn, doc_id, version_id, "timetable", search_questions, is_active=False)
+            self._apply_universal_doc_metadata_in_tx(
+                conn,
+                doc_id,
+                department=department,
+                semester=semester,
+                section=section,
+                academic_year=academic_year,
+                effective_date=effective_date,
+                mismatch_warning=mismatch_warning,
+                structured_payload=structured_payload,
             )
             conn.commit()
         return {"entry_count": len(deduped), "flagged_count": flagged, "chunk_count": chunk_count}
@@ -992,6 +1298,14 @@ class PostgresRepository:
         entries: list[dict[str, Any]],
         chunks: list[dict[str, Any]] | None = None,
         summary_text: str | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         """Batch-store deduplicated draft exam seating rows and processing telemetry."""
         seen: set[tuple[Any, ...]] = set()
@@ -1062,13 +1376,26 @@ class PostgresRepository:
             conn.execute(
                 """
                 UPDATE uploaded_documents
-                SET status = 'review_ready',
+                SET status = %s,
                     summary_text = COALESCE(%s, summary_text),
                     error_message = NULL,
                     updated_at = NOW()
                 WHERE id = %s
                 """,
-                (summary_text, doc_id),
+                ("needs_review" if mismatch_warning else "review_ready", summary_text, doc_id),
+            )
+            if search_questions is not None:
+                self._insert_search_index_in_tx(conn, doc_id, version_id, "exam_seating", search_questions, is_active=False)
+            self._apply_universal_doc_metadata_in_tx(
+                conn,
+                doc_id,
+                department=department,
+                semester=semester,
+                section=section,
+                academic_year=academic_year,
+                effective_date=effective_date,
+                mismatch_warning=mismatch_warning,
+                structured_payload=structured_payload,
             )
             conn.commit()
         return {"entry_count": len(deduped), "flagged_count": flagged, "chunk_count": chunk_count}
@@ -1087,6 +1414,15 @@ class PostgresRepository:
         warnings: list[str],
         records: list[dict[str, Any]],
         chunks: list[dict[str, Any]],
+        student_records: list[dict[str, Any]] | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         """Store universal JSONB structured records and searchable document chunks for admin review."""
         flagged = sum(1 for r in records if r.get("needs_review"))
@@ -1120,6 +1456,9 @@ class PostgresRepository:
                 with conn.cursor() as cur:
                     _bulk_insert_unnest(cur, "university_records", _UNIVERSAL_UNNEST_COLS, rec_params, trailing_const={"is_active": "FALSE"})
             chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks, is_active=False)
+            sr_count, sr_flagged = self._insert_student_records_in_tx(conn, version_id, student_records, is_active=False)
+            flagged += sr_flagged
+            q_count = self._insert_search_index_in_tx(conn, doc_id, version_id, doc_category, search_questions, is_active=False)
             conn.execute(
                 """
                 INSERT INTO document_processing_jobs (
@@ -1145,15 +1484,26 @@ class PostgresRepository:
                 SET doc_category = %s,
                     classification_confidence = %s,
                     summary_text = %s,
-                    status = 'review_ready',
+                    status = %s,
                     error_message = NULL,
                     updated_at = NOW()
                 WHERE id = %s
                 """,
-                (doc_category, confidence_level := classification_confidence, summary_text, doc_id),
+                (doc_category, classification_confidence, summary_text, "needs_review" if mismatch_warning else "review_ready", doc_id),
+            )
+            self._apply_universal_doc_metadata_in_tx(
+                conn,
+                doc_id,
+                department=department,
+                semester=semester,
+                section=section,
+                academic_year=academic_year,
+                effective_date=effective_date,
+                mismatch_warning=mismatch_warning,
+                structured_payload=structured_payload,
             )
             conn.commit()
-        return {"entry_count": len(records), "chunk_count": chunk_count, "flagged_count": flagged}
+        return {"entry_count": len(records) + sr_count, "chunk_count": chunk_count, "flagged_count": flagged, "search_question_count": q_count}
 
     def save_local_ingest_extraction(
         self,
@@ -1178,6 +1528,15 @@ class PostgresRepository:
         universal_records: list[dict[str, Any]],
         chunks: list[dict[str, Any]],
         ocr_engine_used: str | None = None,
+        student_records: list[dict[str, Any]] | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         """Store locally extracted audit metadata, tables, chunks, and relational drafts in Neon Postgres."""
         flagged = 0
@@ -1287,7 +1646,7 @@ class PostgresRepository:
                     with conn.cursor() as cur:
                         _bulk_insert_unnest(cur, "academic_calendar_entries", _CALENDAR_UNNEST_COLS, cal_params, trailing_const={"is_active": "FALSE"})
                 entry_count = len(cal_params)
-            elif universal_records:
+            if doc_category not in ("timetable", "exam_seating") and universal_records:
                 u_params = []
                 for r in universal_records:
                     if r.get("needs_review"):
@@ -1316,7 +1675,12 @@ class PostgresRepository:
                 if u_params:
                     with conn.cursor() as cur:
                         _bulk_insert_unnest(cur, "university_records", _UNIVERSAL_UNNEST_COLS, u_params, trailing_const={"is_active": "FALSE"})
-                entry_count = len(u_params)
+                entry_count += len(u_params)
+
+            sr_count, sr_flagged = self._insert_student_records_in_tx(conn, version_id, student_records, is_active=False)
+            flagged += sr_flagged
+            entry_count += sr_count
+            self._insert_search_index_in_tx(conn, doc_id, version_id, doc_category, search_questions, is_active=False)
 
             chunk_count = self._insert_chunks_in_tx(conn, doc_id, version_id, chunks, is_active=False)
             model_label = processing_source + (f" ({ocr_engine_used})" if ocr_engine_used else "")
@@ -1345,7 +1709,7 @@ class PostgresRepository:
                     extracted_tables = %s::jsonb,
                     raw_extracted_text = %s,
                     processing_duration_ms = %s,
-                    status = 'review_ready',
+                    status = %s,
                     error_message = NULL,
                     updated_at = NOW()
                 WHERE id = %s
@@ -1363,8 +1727,20 @@ class PostgresRepository:
                     json.dumps(extracted_tables[:25]),
                     raw_extracted_text[:60000],
                     processing_duration_ms,
+                    "needs_review" if mismatch_warning else "review_ready",
                     doc_id,
                 ),
+            )
+            self._apply_universal_doc_metadata_in_tx(
+                conn,
+                doc_id,
+                department=department,
+                semester=semester,
+                section=section,
+                academic_year=academic_year,
+                effective_date=effective_date,
+                mismatch_warning=mismatch_warning,
+                structured_payload=structured_payload,
             )
             conn.commit()
         return {"entry_count": entry_count, "chunk_count": chunk_count, "flagged_count": flagged}
@@ -1377,22 +1753,28 @@ class PostgresRepository:
             params.extend([limit, offset])
             rows = conn.execute(
                 f"""
-                SELECT d.id, d.doc_category, d.title, d.original_filename, d.mime_type, d.file_format,
+                SELECT d.id, d.doc_category, d.title, d.description, d.department, d.semester, d.section,
+                       d.academic_year, d.effective_date, d.mismatch_warning,
+                       d.original_filename, d.mime_type, d.file_format,
                        d.summary_text, d.classification_confidence, d.storage_provider, d.processing_source,
                        d.page_or_sheet_count, d.extracted_chars, d.ocr_chars, d.ocr_confidence_avg,
                        d.processing_duration_ms,
-                       d.file_size_bytes, d.status, d.error_message, d.created_at, d.updated_at,
+                       d.file_size_bytes, d.status, d.error_message, d.approved_at, d.archived_at,
+                       d.created_at, d.updated_at,
                        v.id AS version_id, v.version_number, v.is_active AS is_published, v.published_at,
                        (SELECT flagged_count FROM document_processing_jobs j
                         WHERE j.document_id = d.id ORDER BY j.started_at DESC LIMIT 1) AS flagged_count,
                        (SELECT model_used FROM document_processing_jobs j
                         WHERE j.document_id = d.id ORDER BY j.started_at DESC LIMIT 1) AS model_used,
                        (SELECT COUNT(*) FROM document_chunks c WHERE c.version_id = v.id) AS chunk_count,
+                       (SELECT COUNT(*) FROM document_search_index q WHERE q.version_id = v.id) AS search_question_count,
+                       (SELECT COUNT(*) FROM student_records sr WHERE sr.version_id = v.id) AS student_record_count,
                        CASE
                            WHEN d.doc_category = 'timetable' THEN (SELECT COUNT(*) FROM timetable_entries t WHERE t.version_id = v.id)
                            WHEN d.doc_category = 'exam_seating' THEN (SELECT COUNT(*) FROM exam_seating_entries e WHERE e.version_id = v.id)
                            WHEN d.doc_category = 'academic_calendar' THEN (SELECT COUNT(*) FROM academic_calendar_entries ac WHERE ac.version_id = v.id)
-                           ELSE (SELECT COUNT(*) FROM university_records r WHERE r.version_id = v.id)
+                           ELSE (SELECT COUNT(*) FROM university_records r WHERE r.version_id = v.id) +
+                                (SELECT COUNT(*) FROM student_records sr WHERE sr.version_id = v.id)
                        END AS entry_count
                 FROM uploaded_documents d
                 LEFT JOIN document_versions v ON v.document_id = d.id
@@ -1409,12 +1791,15 @@ class PostgresRepository:
         with self._db.connection() as conn:
             doc = conn.execute(
                 """
-                SELECT d.id, d.doc_category, d.title, d.original_filename, d.mime_type, d.file_format,
+                SELECT d.id, d.doc_category, d.title, d.description, d.department, d.semester, d.section,
+                       d.academic_year, d.effective_date, d.mismatch_warning, d.structured_payload,
+                       d.original_filename, d.mime_type, d.file_format,
                        d.summary_text, d.classification_confidence, d.storage_provider, d.storage_key,
                        d.processing_source, d.page_or_sheet_count, d.extracted_chars, d.ocr_chars,
                        d.ocr_confidence_avg, d.unreadable_sections, d.extracted_tables,
                        d.raw_extracted_text, d.processing_duration_ms,
-                       d.file_size_bytes, d.status, d.error_message, d.created_at, d.updated_at,
+                       d.file_size_bytes, d.status, d.error_message, d.approved_at, d.archived_at,
+                       d.created_at, d.updated_at,
                        v.id AS version_id, v.version_number, v.is_active AS is_published, v.published_at
                 FROM uploaded_documents d
                 LEFT JOIN document_versions v ON v.document_id = d.id
@@ -1490,11 +1875,32 @@ class PostgresRepository:
                 """,
                 (ver_id,),
             ).fetchall()
+            sr_rows = conn.execute(
+                """
+                SELECT * FROM student_records
+                WHERE version_id = %s
+                ORDER BY srn ASC, record_category ASC
+                LIMIT 500
+                """,
+                (ver_id,),
+            ).fetchall()
+            sq_rows = conn.execute(
+                """
+                SELECT id, question_text, keywords_text, doc_category, branch, semester, section, answer_hint_type
+                FROM document_search_index
+                WHERE version_id = %s
+                ORDER BY question_text ASC
+                LIMIT 150
+                """,
+                (ver_id,),
+            ).fetchall()
             result = _serialize_row(doc) or {}
             result["job"] = _serialize_row(job)
             result["entries"] = entries
             result["academic_calendar_entries"] = calendar_entries
             result["universal_records"] = universal_records
+            result["student_records"] = [_serialize_row(r) for r in sr_rows]
+            result["search_questions"] = [_serialize_row(q) for q in sq_rows]
             result["chunks"] = [_serialize_row(c) for c in c_rows]
             return result
 
@@ -1508,6 +1914,14 @@ class PostgresRepository:
         universal_records: list[dict[str, Any]] | None = None,
         new_doc_category: str | None = None,
         academic_calendar_entries: list[dict[str, Any]] | None = None,
+        student_records: list[dict[str, Any]] | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        description: str | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> None:
         """Save admin edits on extracted rows or document category before publishing."""
         effective_category = new_doc_category or doc_category
@@ -1630,11 +2044,80 @@ class PostgresRepository:
                     ]
                     with conn.cursor() as cur:
                         _bulk_insert_unnest(cur, "university_records", _UNIVERSAL_UNNEST_COLS, params, trailing_const={"is_active": "FALSE"})
+            if student_records is not None:
+                self._insert_student_records_in_tx(conn, version_id, student_records, is_active=False)
+            if search_questions is not None:
+                self._insert_search_index_in_tx(conn, doc_id, version_id, effective_category, search_questions, is_active=False)
+            self._apply_universal_doc_metadata_in_tx(
+                conn,
+                doc_id,
+                description=description,
+                department=department,
+                semester=semester,
+                section=section,
+                academic_year=academic_year,
+                effective_date=effective_date,
+                mismatch_warning=None,
+            )
             conn.execute(
                 "UPDATE uploaded_documents SET status = 'review_ready', updated_at = NOW() WHERE id = %s",
                 (doc_id,),
             )
             conn.commit()
+
+    def approve_document(self, doc_id: str, admin_user_id: str) -> dict[str, Any]:
+        """Mark reviewed document as formally Approved by admin before/alongside publishing."""
+        with self._db.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE uploaded_documents
+                SET status = 'approved',
+                    approved_by = %s,
+                    approved_at = NOW(),
+                    mismatch_warning = NULL,
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, status, approved_at
+                """,
+                (admin_user_id, doc_id),
+            ).fetchone()
+            if not row:
+                raise ValueError("Document not found.")
+            conn.commit()
+            return _serialize_row(row) or {}
+
+    def archive_document(self, doc_id: str) -> dict[str, Any]:
+        """Archive a document safely so students no longer receive its records while history stays intact."""
+        with self._db.connection() as conn:
+            ver_rows = conn.execute(
+                "SELECT id FROM document_versions WHERE document_id = %s",
+                (doc_id,),
+            ).fetchall()
+            if not ver_rows:
+                raise ValueError("Document not found.")
+            ver_ids = [r["id"] for r in ver_rows]
+            for tbl in (
+                "timetable_entries",
+                "exam_seating_entries",
+                "academic_calendar_entries",
+                "university_records",
+                "student_records",
+                "document_chunks",
+                "document_search_index",
+            ):
+                conn.execute(f"UPDATE {tbl} SET is_active = FALSE WHERE version_id = ANY(%s::uuid[])", (ver_ids,))
+            conn.execute("UPDATE document_versions SET is_active = FALSE WHERE document_id = %s", (doc_id,))
+            row = conn.execute(
+                """
+                UPDATE uploaded_documents
+                SET status = 'archived', archived_at = NOW(), updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, status, archived_at
+                """,
+                (doc_id,),
+            ).fetchone()
+            conn.commit()
+            return _serialize_row(row) or {}
 
     def publish_document(
         self,
@@ -1743,10 +2226,18 @@ class PostgresRepository:
                     conn.execute(
                         """
                         UPDATE uploaded_documents
-                        SET status = 'archived', updated_at = NOW()
+                        SET status = 'archived', archived_at = NOW(), updated_at = NOW()
                         WHERE doc_category = 'exam_seating' AND status = 'published' AND id <> %s
                         """,
                         (doc_id,),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE document_search_index
+                        SET is_active = FALSE
+                        WHERE doc_category = 'exam_seating' AND version_id <> %s
+                        """,
+                        (ver_id,),
                     )
                 conn.execute(
                     "UPDATE exam_seating_entries SET is_active = TRUE, needs_review = FALSE WHERE version_id = %s",
@@ -1775,9 +2266,10 @@ class PostgresRepository:
                 cnt_row = conn.execute(
                     """
                     SELECT (SELECT COUNT(*) FROM university_records WHERE version_id = %s) +
+                           (SELECT COUNT(*) FROM student_records WHERE version_id = %s) +
                            (SELECT COUNT(*) FROM document_chunks WHERE version_id = %s) AS total_items
                     """,
-                    (ver_id, ver_id),
+                    (ver_id, ver_id, ver_id),
                 ).fetchone()
                 if not cnt_row or cnt_row["total_items"] == 0:
                     raise ValueError("Cannot publish a document with no extracted records or text chunks.")
@@ -1786,6 +2278,14 @@ class PostgresRepository:
                     (doc_category, ver_id),
                 )
 
+            conn.execute(
+                "UPDATE student_records SET is_active = TRUE, needs_review = FALSE WHERE version_id = %s",
+                (ver_id,),
+            )
+            conn.execute(
+                "UPDATE document_search_index SET is_active = TRUE, doc_category = %s WHERE version_id = %s",
+                (doc_category, ver_id),
+            )
             conn.execute(
                 "UPDATE document_chunks SET is_active = TRUE WHERE version_id = %s",
                 (ver_id,),
@@ -1799,8 +2299,16 @@ class PostgresRepository:
                 (admin_user_id, ver_id),
             )
             conn.execute(
-                "UPDATE uploaded_documents SET status = 'published', updated_at = NOW() WHERE id = %s",
-                (doc_id,),
+                """
+                UPDATE uploaded_documents
+                SET status = 'published',
+                    approved_by = COALESCE(approved_by, %s),
+                    approved_at = COALESCE(approved_at, NOW()),
+                    mismatch_warning = NULL,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (admin_user_id, doc_id),
             )
             conn.commit()
             return {"document_id": doc_id, "version_id": str(ver_id), "status": "published", "doc_category": doc_category}
@@ -1855,19 +2363,93 @@ class PostgresRepository:
             ).fetchall()
             return [_serialize_row(r) for r in rows]  # type: ignore[misc]
 
+    def get_active_student_records_for_srn(self, srn: str) -> list[dict[str, Any]]:
+        """Return strictly verified SRN-locked private student records (fees, marks, attendance, proctor)."""
+        clean_srn = srn.replace(" ", "").upper()
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT sr.*, d.id AS document_id, d.title AS document_title, d.doc_category,
+                       v.version_number, v.published_at
+                FROM student_records sr
+                JOIN document_versions v ON v.id = sr.version_id
+                JOIN uploaded_documents d ON d.id = v.document_id
+                WHERE sr.is_active = TRUE AND sr.srn = %s
+                ORDER BY sr.as_of_date DESC NULLS LAST, v.published_at DESC NULLS LAST
+                LIMIT 50
+                """,
+                (clean_srn,),
+            ).fetchall()
+            return [_serialize_row(r) for r in rows]  # type: ignore[misc]
+
+    def get_published_search_catalog(self) -> dict[str, Any]:
+        """Return published document titles and active search question topics for zero-AI domain learning."""
+        with self._db.connection() as conn:
+            title_rows = conn.execute(
+                """
+                SELECT DISTINCT title, doc_category
+                FROM uploaded_documents
+                WHERE status = 'published'
+                LIMIT 100
+                """
+            ).fetchall()
+            q_rows = conn.execute(
+                """
+                SELECT DISTINCT question_text, keywords_text
+                FROM document_search_index
+                WHERE is_active = TRUE
+                LIMIT 200
+                """
+            ).fetchall()
+        titles = [r["title"] for r in title_rows if r.get("title")]
+        categories = {r["doc_category"] for r in title_rows if r.get("doc_category")}
+        keywords = [
+            f"{r.get('question_text', '')} {r.get('keywords_text', '')}".strip()
+            for r in q_rows
+        ]
+        return {"titles": titles, "categories": categories, "question_cues": keywords}
+
+    def _has_pg_trgm(self, conn: Any) -> bool:
+        cached = getattr(self, "_pg_trgm_ready", None)
+        if cached is not None:
+            return bool(cached)
+        try:
+            row = conn.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS ok").fetchone()
+            self._pg_trgm_ready = bool(row and row["ok"])
+        except Exception:
+            self._pg_trgm_ready = False
+        return bool(self._pg_trgm_ready)
+
     def search_universal_context(
         self,
         query: str,
         branch: str,
         semester: int,
         section: str,
-        limit_records: int = 8,
-        limit_chunks: int = 6,
+        limit_records: int = 10,
+        limit_chunks: int = 8,
+        doc_category_hints: set[str] | None = None,
     ) -> dict[str, Any]:
-        """Search active university_records (JSONB) and document_chunks (FTS) with conflict detection."""
+        """Multi-signal search across document_search_index, university_records, and document_chunks."""
         canon_branch = canonicalize_branch(branch)
         canon_section = canonicalize_section(section, branch=canon_branch)
+        hints_list = sorted(doc_category_hints or set())
+        stopwords = {
+            "what", "when", "where", "who", "which", "how", "is", "are", "was", "were",
+            "my", "our", "the", "for", "of", "in", "on", "to", "at", "by", "do", "does",
+            "did", "can", "could", "would", "please", "tell", "show", "give", "me",
+            "about", "with", "from", "any", "this", "that", "today", "tomorrow",
+        }
+        raw_tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9]+", query or "")]
+        tokens = [t for t in raw_tokens if len(t) >= 2 and t not in stopwords][:10]
+        if not tokens:
+            tokens = [t for t in raw_tokens if len(t) >= 2][:6]
+        or_ts = " | ".join(tokens)
+        short_q = " ".join(tokens)[:120] or (query or "").strip()[:120]
+
         with self._db.connection() as conn:
+            has_trgm = self._has_pg_trgm(conn)
+
             cal_rows = conn.execute(
                 """
                 SELECT 'academic_calendar' AS record_type, ac.event_title AS title, ac.branch, ac.semester,
@@ -1883,14 +2465,91 @@ class PostgresRepository:
                 WHERE ac.is_active = TRUE
                   AND (ac.branch IS NULL OR ac.branch = %s)
                   AND (ac.semester IS NULL OR ac.semester = %s)
-                ORDER BY ac.start_date ASC NULLS LAST
-                LIMIT 10
+                ORDER BY (CASE WHEN ac.start_date >= CURRENT_DATE THEN 0 ELSE 1 END), ac.start_date ASC NULLS LAST
+                LIMIT 12
                 """,
                 (canon_branch, semester),
             ).fetchall()
 
+            # 1. Search auto-generated student question & keyword index (Section 6)
+            search_hits: list[dict[str, Any]] = []
+            if or_ts or short_q:
+                if has_trgm:
+                    q_rows = conn.execute(
+                        """
+                        SELECT q.document_id, q.doc_category, q.question_text, q.keywords_text,
+                               q.answer_hint_type, q.target_record_id,
+                               d.title AS document_title, v.version_number,
+                               (
+                                   (CASE WHEN %s <> '' AND q.search_vector @@ to_tsquery('english', %s)
+                                         THEN ts_rank_cd(q.search_vector, to_tsquery('english', %s)) * 2.0 ELSE 0.0 END)
+                                   + word_similarity(%s, q.question_text || ' ' || q.keywords_text) * 1.5
+                                   + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND q.doc_category = ANY(%s::text[]) THEN 0.5 ELSE 0.0 END)
+                                   + (CASE WHEN q.section = %s THEN 0.4 WHEN q.branch = %s THEN 0.2 ELSE 0.0 END)
+                               ) AS score
+                        FROM document_search_index q
+                        JOIN document_versions v ON v.id = q.version_id
+                        JOIN uploaded_documents d ON d.id = q.document_id
+                        WHERE q.is_active = TRUE
+                          AND (q.branch IS NULL OR q.branch = %s)
+                          AND (q.semester IS NULL OR q.semester = %s)
+                          AND (q.section IS NULL OR q.section = %s)
+                          AND (
+                              (%s <> '' AND q.search_vector @@ to_tsquery('english', %s))
+                              OR word_similarity(%s, q.question_text || ' ' || q.keywords_text) > 0.28
+                          )
+                        ORDER BY score DESC, v.published_at DESC NULLS LAST
+                        LIMIT 10
+                        """,
+                        (
+                            or_ts, or_ts, or_ts, short_q, hints_list, hints_list,
+                            canon_section, canon_branch,
+                            canon_branch, semester, canon_section,
+                            or_ts, or_ts, short_q,
+                        ),
+                    ).fetchall()
+                elif or_ts:
+                    q_rows = conn.execute(
+                        """
+                        SELECT q.document_id, q.doc_category, q.question_text, q.keywords_text,
+                               q.answer_hint_type, q.target_record_id,
+                               d.title AS document_title, v.version_number,
+                               (
+                                   ts_rank_cd(q.search_vector, to_tsquery('english', %s)) * 2.0
+                                   + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND q.doc_category = ANY(%s::text[]) THEN 0.5 ELSE 0.0 END)
+                               ) AS score
+                        FROM document_search_index q
+                        JOIN document_versions v ON v.id = q.version_id
+                        JOIN uploaded_documents d ON d.id = q.document_id
+                        WHERE q.is_active = TRUE
+                          AND (q.branch IS NULL OR q.branch = %s)
+                          AND (q.semester IS NULL OR q.semester = %s)
+                          AND (q.section IS NULL OR q.section = %s)
+                          AND q.search_vector @@ to_tsquery('english', %s)
+                        ORDER BY score DESC, v.published_at DESC NULLS LAST
+                        LIMIT 10
+                        """,
+                        (or_ts, hints_list, hints_list, canon_branch, semester, canon_section, or_ts),
+                    ).fetchall()
+                else:
+                    q_rows = []
+                search_hits = [_serialize_row(r) or {} for r in q_rows]
+
+            # 2. Structured university_records scored across title + summary_text + category + branch/section
+            like_pats = [f"%{t}%" for t in tokens[:5]]
+            like_sql = " OR ".join(["r.title ILIKE %s OR r.summary_text ILIKE %s" for _ in like_pats]) or "TRUE"
+            rec_params_list: list[Any] = [hints_list, hints_list, canon_section, canon_branch]
+            if has_trgm:
+                trgm_expr = " + word_similarity(%s, r.title || ' ' || r.summary_text)"
+                rec_params_list.append(short_q)
+            else:
+                trgm_expr = ""
+            rec_params_list.extend([canon_branch, semester, canon_section])
+            for lp in like_pats:
+                rec_params_list.extend([lp, lp])
+            rec_params_list.append(limit_records)
             rec_rows = conn.execute(
-                """
+                f"""
                 SELECT r.record_type, r.title, r.branch, r.semester, r.section, r.event_date,
                        r.details, r.summary_text, r.source_sheet, r.source_page, r.source_slide,
                        r.source_row, r.source_cell, r.doc_category,
@@ -1902,37 +2561,86 @@ class PostgresRepository:
                   AND (r.branch IS NULL OR r.branch = %s)
                   AND (r.semester IS NULL OR r.semester = %s)
                   AND (r.section IS NULL OR r.section = %s)
+                  AND ({like_sql})
                 ORDER BY
-                    (CASE WHEN r.title ILIKE %s OR r.summary_text ILIKE %s THEN 0 ELSE 1 END),
+                    (
+                        (CASE WHEN CARDINALITY(%s::text[]) > 0 AND r.doc_category = ANY(%s::text[]) THEN 1.2 ELSE 0.0 END)
+                        + (CASE WHEN r.section = %s THEN 0.8 WHEN r.branch = %s THEN 0.4 ELSE 0.0 END)
+                        {trgm_expr}
+                    ) DESC,
                     v.published_at DESC NULLS LAST
                 LIMIT %s
                 """,
-                (canon_branch, semester, canon_section, f"%{query[:60]}%", f"%{query[:60]}%", limit_records),
+                # Re-order params cleanly matching SELECT ORDER BY vs WHERE clauses:
+                [canon_branch, semester, canon_section]
+                + [p for lp in like_pats for p in (lp, lp)]
+                + [hints_list, hints_list, canon_section, canon_branch]
+                + ([short_q] if has_trgm else [])
+                + [limit_records],
             ).fetchall()
 
-            chunk_rows = conn.execute(
-                """
-                SELECT c.heading, c.source_sheet, c.source_page, c.source_slide, c.source_row, c.source_cell,
-                       c.chunk_text, d.id AS document_id, d.title AS document_title, d.doc_category,
-                       v.version_number, v.published_at,
-                       ts_rank(c.search_vector, plainto_tsquery('english', %s)) AS rank_score
-                FROM document_chunks c
-                JOIN document_versions v ON v.id = c.version_id
-                JOIN uploaded_documents d ON d.id = v.document_id
-                WHERE c.is_active = TRUE
-                  AND c.search_vector @@ plainto_tsquery('english', %s)
-                ORDER BY rank_score DESC, v.published_at DESC NULLS LAST
-                LIMIT %s
-                """,
-                (query, query, limit_chunks),
-            ).fetchall()
+            # 3. Document chunks with flexible OR FTS + pg_trgm similarity + category/scope weighting
+            if has_trgm:
+                chunk_rows = conn.execute(
+                    """
+                    SELECT c.heading, c.source_sheet, c.source_page, c.source_slide, c.source_row, c.source_cell,
+                           c.chunk_text, d.id AS document_id, d.title AS document_title, d.doc_category,
+                           v.version_number, v.published_at,
+                           (
+                               (CASE WHEN %s <> '' AND c.search_vector @@ to_tsquery('english', %s)
+                                     THEN ts_rank_cd(c.search_vector, to_tsquery('english', %s)) * 2.0 ELSE 0.0 END)
+                               + word_similarity(%s, c.chunk_text) * 1.4
+                               + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND d.doc_category = ANY(%s::text[]) THEN 0.6 ELSE 0.0 END)
+                               + (CASE WHEN d.department = %s THEN 0.35 ELSE 0.0 END)
+                               + (CASE WHEN d.semester = %s THEN 0.25 ELSE 0.0 END)
+                           ) AS rank_score
+                    FROM document_chunks c
+                    JOIN document_versions v ON v.id = c.version_id
+                    JOIN uploaded_documents d ON d.id = v.document_id
+                    WHERE c.is_active = TRUE
+                      AND (
+                          (%s <> '' AND c.search_vector @@ to_tsquery('english', %s))
+                          OR word_similarity(%s, c.chunk_text) > 0.28
+                      )
+                    ORDER BY rank_score DESC, v.published_at DESC NULLS LAST
+                    LIMIT %s
+                    """,
+                    (
+                        or_ts, or_ts, or_ts, short_q,
+                        hints_list, hints_list, canon_branch, semester,
+                        or_ts, or_ts, short_q, limit_chunks,
+                    ),
+                ).fetchall()
+            elif or_ts:
+                chunk_rows = conn.execute(
+                    """
+                    SELECT c.heading, c.source_sheet, c.source_page, c.source_slide, c.source_row, c.source_cell,
+                           c.chunk_text, d.id AS document_id, d.title AS document_title, d.doc_category,
+                           v.version_number, v.published_at,
+                           (
+                               ts_rank_cd(c.search_vector, to_tsquery('english', %s)) * 2.0
+                               + (CASE WHEN CARDINALITY(%s::text[]) > 0 AND d.doc_category = ANY(%s::text[]) THEN 0.6 ELSE 0.0 END)
+                               + (CASE WHEN d.department = %s THEN 0.35 ELSE 0.0 END)
+                               + (CASE WHEN d.semester = %s THEN 0.25 ELSE 0.0 END)
+                           ) AS rank_score
+                    FROM document_chunks c
+                    JOIN document_versions v ON v.id = c.version_id
+                    JOIN uploaded_documents d ON d.id = v.document_id
+                    WHERE c.is_active = TRUE
+                      AND c.search_vector @@ to_tsquery('english', %s)
+                    ORDER BY rank_score DESC, v.published_at DESC NULLS LAST
+                    LIMIT %s
+                    """,
+                    (or_ts, hints_list, hints_list, canon_branch, semester, or_ts, limit_chunks),
+                ).fetchall()
+            else:
+                chunk_rows = []
 
-            if not chunk_rows:
-                # Fallback for short codes/acronyms like 'CIE' or '25BECSE301'
-                tokens = [t for t in query.split() if len(t) >= 3][:4]
-                if tokens:
-                    like_clauses = " OR ".join(["c.chunk_text ILIKE %s" for _ in tokens])
-                    like_params: list[Any] = [f"%{t}%" for t in tokens] + [limit_chunks]
+            if not chunk_rows and tokens:
+                ilike_toks = [t for t in tokens if len(t) >= 3][:4]
+                if ilike_toks:
+                    like_clauses = " OR ".join(["c.chunk_text ILIKE %s" for _ in ilike_toks])
+                    ilike_params: list[Any] = [f"%{t}%" for t in ilike_toks] + [limit_chunks]
                     chunk_rows = conn.execute(
                         f"""
                         SELECT c.heading, c.source_sheet, c.source_page, c.source_slide, c.source_row, c.source_cell,
@@ -1945,7 +2653,7 @@ class PostgresRepository:
                         ORDER BY v.published_at DESC NULLS LAST
                         LIMIT %s
                         """,
-                        like_params,
+                        ilike_params,
                     ).fetchall()
 
             conflict_rows = conn.execute(
@@ -1955,7 +2663,7 @@ class PostgresRepository:
                 FROM uploaded_documents d
                 JOIN document_versions v ON v.document_id = d.id
                 WHERE v.is_active = TRUE
-                  AND d.doc_category IN ('academic_calendar', 'exam_timetable', 'rules')
+                  AND d.doc_category IN ('academic_calendar', 'exam_timetable', 'rules', 'proctor_directory', 'fee_rules')
                 GROUP BY d.doc_category
                 HAVING COUNT(DISTINCT d.id) > 1
                 """
@@ -2004,6 +2712,16 @@ class PostgresRepository:
                 }
             formatted_records.append(_serialize_row(row) or {})
 
+        for h in search_hits:
+            did = str(h.get("document_id") or "")
+            if did and not any(s["document_id"] == did for s in sources_map.values()):
+                sources_map[did] = {
+                    "document_id": did,
+                    "title": h.get("document_title") or "University Document",
+                    "doc_category": h.get("doc_category") or "unclassified",
+                    "version_number": int(h.get("version_number") or 1),
+                }
+
         conflicts = [
             f"Multiple active '{c['doc_category']}' documents exist: {', '.join(c['titles'])}"
             for c in conflict_rows
@@ -2011,6 +2729,7 @@ class PostgresRepository:
         return {
             "records": formatted_records,
             "chunks": formatted_chunks,
+            "search_hits": search_hits,
             "sources": list(sources_map.values()),
             "conflicts": conflicts,
         }

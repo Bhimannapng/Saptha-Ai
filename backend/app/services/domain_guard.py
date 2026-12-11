@@ -36,11 +36,13 @@ _STRONG_UNIVERSITY_PATTERNS = [
     r"\b(saptha|sapthagiri|snpsu|university|college|campus|institute|department|dept)\b",
     r"\b(class|classes|lecture|lectures|lab|labs|period|periods|timetable|time table|schedule)\b",
     r"\b(subject|subjects|course|courses|syllabus|module|unit|credits|textbook)\b",
-    r"\b(room|classroom|classrooms|hall|block|floor|cabin|library|sports|proctor|pwm)\b",
+    r"\b(room|classroom|classrooms|hall|block|floor|cabin|library|sports|proctor|mentor|mentee|pwm)\b",
     r"\b(exam|exams|examination|examinations|seat|seating|hall ticket|cie|see|ia|viva|practical)\b",
     r"\b(srn|usn|branch|section|semester|sem|batch|advisor|faculty|professor|teacher|sir|madam|hod|dean|registrar)\b",
     r"\b(notice|circular|calendar|holiday|vacation|working day|assignment|submission|due date)\b",
-    r"\b(question bank|important questions|notes|lecture notes|attendance|shortage|cgpa|sgpa|rules|ordinance|regulation)\b",
+    r"\b(question bank|important questions|notes|lecture notes|attendance|shortage|cgpa|sgpa|marks|score|result|results|backlog|revaluation)\b",
+    r"\b(fee|fees|tuition|dues|pending|scholarship|hostel|mess|transport|bus|fine|challan|receipt|bonafide)\b",
+    r"\b(id card|office|contact|email|phone|internship|placement|rules|ordinance|regulation)\b",
     r"\b(first class|last class|next class|current class)\b",
     r"\buploaded\s*(?:document|doc|pdf|file|sheet|excel)\b",
 ]
@@ -74,6 +76,7 @@ def evaluate_question_domain(
     question: str,
     known_subjects: Iterable[str] = (),
     known_doc_titles: Iterable[str] = (),
+    known_search_cues: Iterable[str] = (),
 ) -> GuardDecision:
     """Classify greetings, university questions, and off-topic queries without spending AI tokens."""
     normalized = re.sub(r"[^\w\s:./-]", " ", (question or "").lower()).strip()
@@ -108,20 +111,30 @@ def evaluate_question_domain(
             if len(t_clean) >= 2 and re.search(rf"\b{re.escape(t_clean)}\b", normalized):
                 has_strong_uni = True
                 break
-    if not has_strong_uni:
-        for title in known_doc_titles:
-            for token in re.findall(r"[a-z0-9]{4,}", (title or "").lower()):
-                if token in normalized:
-                    has_strong_uni = True
-                    break
-            if has_strong_uni:
-                break
 
     if has_strong_uni:
         return GuardDecision(category="university")
 
     if any(re.search(pat, normalized) for pat in _OFF_TOPIC_SIGNALS):
         return GuardDecision(category="off_topic", reply=OFF_TOPIC_POLITE_REPLY)
+
+    _generic_cue_stopwords = {
+        "list", "sheet", "file", "info", "data", "details", "detail", "table",
+        "document", "documents", "report", "records", "record", "version",
+        "update", "updated", "final", "draft", "copy", "page", "pages", "form",
+        "what", "where", "when", "which", "who", "whom", "whose", "will", "have",
+        "tell", "show", "give", "about", "today", "tomorrow", "yesterday",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "morning", "evening", "next", "last", "this", "that", "with", "from",
+        "your", "their", "here", "there", "directory", "name", "section", "department",
+    }
+    if known_doc_titles or known_search_cues:
+        for cue in (*known_doc_titles, *known_search_cues):
+            for token in re.findall(r"[a-z]{4,}", (cue or "").lower()):
+                if token in _generic_cue_stopwords:
+                    continue
+                if re.search(rf"\b{re.escape(token)}\b", normalized):
+                    return GuardDecision(category="university")
 
     if any(re.search(pat, normalized) for pat in _WEAK_TIME_ACADEMIC_PATTERNS):
         return GuardDecision(category="university")

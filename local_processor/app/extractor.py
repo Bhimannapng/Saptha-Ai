@@ -22,7 +22,7 @@ from PIL import Image
 from pptx import Presentation
 from striprtf.striprtf import rtf_to_text
 
-from app.config import LocalSettings
+from app.config import LocalSettings, canonicalize_branch, canonicalize_section
 from app.ocr_service import run_hybrid_ocr
 from app.ollama_helper import try_ollama_classify_or_summarize, try_ollama_infer_exam_layout
 from app.structured_mappers import (
@@ -33,15 +33,24 @@ from app.structured_mappers import (
     extract_timetable_from_grids,
     load_spreadsheet_grids,
 )
+from app.universal_intelligence import (
+    analyze_title_vs_content,
+    extract_document_scope_and_entities,
+    extract_universal_structured_payloads,
+    generate_search_questions,
+)
 
 
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
 MAX_IMAGE_PIXELS = 60_000_000
 
 _CATEGORY_RULES: list[tuple[str, list[tuple[str, int]]]] = [
-    ("exam_seating", [(r"\bseating\s*(arrangement|plan|allotment)?\b", 5), (r"\bseat\s*(no|number)\b", 4), (r"\b\d{2}suu[a-z]{2,8}\d{3,4}\b", 4), (r"\bhall\s*(ticket|no)\b", 3)]),
+    ("exam_seating", [(r"\bseating\s*(arrangement|plan|allotment)?\b", 6), (r"\bseat\s*(no|number)\b", 5), (r"\bseat\b", 3), (r"\b\d{2}suu[a-z]{2,8}\d{3,4}\b", 1), (r"\bhall\s*(ticket|no)\b", 3), (r"\broom\s*(no|number)?\b", 2)]),
     ("timetable", [(r"\bday\s*/?\s*time\b", 5), (r"\bcourse\s*allocation\b", 4), (r"\btime\s*table\b", 3), (r"\b(tea|lunch)\s*break\b", 3), (r"\b(mon|tue|wed|thur|fri|sat)\b", 2)]),
     ("exam_timetable", [(r"\bexam(ination)?\s*(time\s*table|schedule|date\s*sheet)\b", 5), (r"\b(cie|see|ia)\s*(exam|schedule|timetable)\b", 4), (r"\bqp\s*code\b", 3)]),
+    ("exam_document", [(r"\bexam(ination)?\s*(instructions|guidelines|rules|notification)\b", 5), (r"\bhall\s*ticket\s*(instructions|rules)\b", 4), (r"\bmalpractice\b", 4)]),
+    ("proctor_directory", [(r"\bproctor\s*(directory|list|details|allotment|system|name)?\b", 6), (r"\bmentor\s*(list|allotment|details|name)?\b", 4), (r"\bassigned\s*(sections?|students?|mentees?)\b", 3)]),
+    ("fee_rules", [(r"\bfee\s*(structure|rules|circular|payment|status|dues|pending|balance|waiver)\b", 6), (r"\bpending\s*(fees?|amount|dues|balance)\b", 6), (r"\btuition\s*fees?\b", 5), (r"\bscholarship\b", 4), (r"\b(fees|challan|dues)\b", 3)]),
     ("academic_calendar", [(r"\bacademic\s*calendar\b", 6), (r"\bcommencement\s*of\s*classes\b", 4), (r"\blast\s*working\s*day\b", 4), (r"\bpublic\s*holiday\b", 3)]),
     ("syllabus", [(r"\bsyllabus\b", 5), (r"\bcourse\s*outcomes\b", 4), (r"\b(module|unit)\s*[-–]?\s*[1-5i]\b", 3), (r"\btext\s*books?\b", 2)]),
     ("question_bank", [(r"\bquestion\s*bank\b", 6), (r"\bimportant\s*questions\b", 4), (r"\bmodel\s*question\s*paper\b", 4)]),
@@ -193,26 +202,31 @@ def _split_chunks(
     return out
 
 
-def _classify_locally(filename: str, title: str, sample: str, requested_category: str, settings: LocalSettings) -> tuple[str, str, str | None]:
-    if requested_category and requested_category != "auto":
-        return requested_category, "high", None
-    corpus = f"{filename}\n{title}\n{sample[:5000]}".lower()
-    scores = []
-    for cat, pats in _CATEGORY_RULES:
-        sc = sum(w for pat, w in pats if re.search(pat, corpus, flags=re.I))
-        if sc > 0:
-            scores.append((cat, sc))
-    scores.sort(key=lambda x: x[1], reverse=True)
-    if scores and scores[0][1] >= 4 and (len(scores) == 1 or scores[0][1] - scores[1][1] >= 2):
-        return scores[0][0], "high", None
+def _classify_locally(
+    filename: str,
+    title: str,
+    description: str | None,
+    sample: str,
+    requested_category: str,
+    settings: LocalSettings,
+) -> tuple[str, str, str | None, str | None]:
+    dual = analyze_title_vs_content(
+        filename=filename,
+        title=title,
+        description=description,
+        content_text=sample,
+        requested_category=requested_category,
+    )
+    eff_cat = dual["effective_category"]
+    conf = dual["classification_confidence"]
+    mismatch = dual.get("mismatch_warning")
+    if eff_cat != "unclassified":
+        return eff_cat, conf, None, mismatch
 
     ollama_out = try_ollama_classify_or_summarize(sample, filename, settings)
     if ollama_out and ollama_out.get("category"):
-        return ollama_out["category"], "medium", ollama_out.get("summary") or None
-
-    if scores and scores[0][1] >= 3:
-        return scores[0][0], "medium", None
-    return "unclassified", "low", None
+        return ollama_out["category"], "medium", ollama_out.get("summary") or None, mismatch
+    return "unclassified", "low", None, mismatch
 
 
 def process_document_locally(
@@ -221,6 +235,7 @@ def process_document_locally(
     data: bytes,
     requested_category: str,
     settings: LocalSettings,
+    description: str | None = None,
     branch_hint: str | None = None,
     semester_hint: int | None = None,
     section_hint: str | None = None,
@@ -232,6 +247,7 @@ def process_document_locally(
 
     chunks: list[dict[str, Any]] = []
     extracted_tables: list[dict[str, Any]] = []
+    full_tables: list[dict[str, Any]] = []
     warnings: list[str] = []
     unreadable_sections: list[dict[str, Any]] = []
     text_parts: list[str] = []
@@ -261,6 +277,11 @@ def process_document_locally(
                 "source_sheet": grid.title,
                 "row_count": len(non_empty),
                 "rows": non_empty[:80],
+            })
+            full_tables.append({
+                "source_sheet": grid.title,
+                "row_count": len(non_empty),
+                "rows": non_empty,
             })
             sheet_txt = "\n".join(" | ".join(c for c in r if c) for r in non_empty)
             extracted_chars += len(sheet_txt)
@@ -481,30 +502,52 @@ def process_document_locally(
             warnings.append("No text detected in image; verify file legibility or retry with Gemini fallback.")
 
     raw_extracted_text = "\n\n".join(text_parts).strip()
-    detected_cat, cls_conf, ollama_summary = _classify_locally(filename, title, raw_extracted_text, requested_category, settings)
+    detected_cat, cls_conf, ollama_summary, mismatch_warning = _classify_locally(
+        filename, title, description, raw_extracted_text, requested_category, settings
+    )
+    if mismatch_warning and mismatch_warning not in warnings:
+        warnings.append(mismatch_warning)
+
+    scope = extract_document_scope_and_entities(
+        title=title,
+        description=description,
+        raw_text=raw_extracted_text,
+        tables=full_tables or extracted_tables,
+        chunks=chunks,
+        canonicalize_branch_fn=canonicalize_branch,
+        canonicalize_section_fn=canonicalize_section,
+        branch_hint=branch_hint,
+        semester_hint=semester_hint or None,
+        section_hint=section_hint,
+    )
+    eff_branch = scope.get("department") or branch_hint
+    eff_sem = scope.get("semester") or semester_hint
+    eff_sec = scope.get("section") or section_hint
 
     # Run specialized deterministic structurers according to category
     universal_records: list[dict[str, Any]] = []
+    student_records: list[dict[str, Any]] = []
     if detected_cat == "timetable" and file_type in ("xlsx", "xls", "csv"):
         grids = load_spreadsheet_grids(file_type, data)
-        tt = extract_timetable_from_grids(grids, branch_hint, semester_hint, section_hint)
+        tt = extract_timetable_from_grids(grids, eff_branch, eff_sem, eff_sec)
         if tt.handled:
             timetable_entries = tt.entries
             warnings.extend(tt.warnings)
     elif detected_cat == "exam_seating":
         exam_seating_entries = extract_exam_seating_from_tables_and_text(
-            extracted_tables,
+            full_tables or extracted_tables,
             raw_extracted_text,
             settings.srn_regex,
             exam_name_hint,
             warnings_out=warnings,
         )
-        if not exam_seating_entries and extracted_tables and settings.local_ollama_enabled:
-            sample_rows = (extracted_tables[0].get("rows") or [])[:12]
+        if not exam_seating_entries and (full_tables or extracted_tables) and settings.local_ollama_enabled:
+            src_tbls = full_tables or extracted_tables
+            sample_rows = (src_tbls[0].get("rows") or [])[:12]
             layout_map = try_ollama_infer_exam_layout(raw_extracted_text[:1200], sample_rows, settings)
             if layout_map:
                 exam_seating_entries, map_warnings = apply_exam_seating_layout_map(
-                    tables=extracted_tables,
+                    tables=src_tbls,
                     layout_map=layout_map,
                     srn_regex=settings.srn_regex,
                     exam_name_hint=exam_name_hint,
@@ -515,33 +558,39 @@ def process_document_locally(
         if not exam_seating_entries:
             warnings.append("No explicit SRN seat rows matched deterministically; review extracted tables/text or explicitly run Gemini fallback.")
     elif detected_cat == "academic_calendar":
-        calendar_entries = extract_academic_calendar_records(extracted_tables, chunks)
+        calendar_entries = extract_academic_calendar_records(full_tables or extracted_tables, chunks)
 
-    # Also build clean fallback university_records from headings/tables for non-timetable docs
-    if detected_cat not in ("timetable", "exam_seating") and chunks:
-        seen_titles: set[str] = set()
-        for ch in chunks[:15]:
-            rec_title = (ch.get("heading") or title)[:160]
-            if rec_title in seen_titles and len(chunks) > 1:
-                rec_title = f"{rec_title} (Part {ch['chunk_index'] + 1})"
-            seen_titles.add(rec_title)
-            universal_records.append({
-                "record_type": detected_cat if detected_cat != "unclassified" else "general",
-                "title": rec_title,
-                "branch": branch_hint,
-                "semester": semester_hint,
-                "section": section_hint,
-                "event_date": None,
-                "details": {"extraction_method": ch.get("extraction_method"), "ocr_confidence": ch.get("ocr_confidence")},
-                "summary_text": (ch.get("chunk_text") or "")[:450],
-                "source_sheet": ch.get("source_sheet"),
-                "source_page": ch.get("source_page"),
-                "source_slide": ch.get("source_slide"),
-                "source_row": ch.get("source_row"),
-                "confidence": "medium" if ch.get("extraction_method") == "ocr" else "high",
-                "needs_review": bool(ch.get("extraction_method") == "ocr" and (ch.get("ocr_confidence") or 100) < 70),
-                "review_note": f"OCR confidence {ch.get('ocr_confidence')}%" if ch.get("extraction_method") == "ocr" else None,
-            })
+    # Universal extensible schemas (Proctor Directory, Faculty Directory, Exam Docs, Private SRN Student Records, General)
+    if detected_cat not in ("timetable", "exam_seating"):
+        ext_payload = extract_universal_structured_payloads(
+            doc_category=detected_cat,
+            title=title,
+            filename=filename,
+            tables=full_tables or extracted_tables,
+            chunks=chunks,
+            raw_text=raw_extracted_text,
+            scope=scope,
+            canonicalize_branch_fn=canonicalize_branch,
+            canonicalize_section_fn=canonicalize_section,
+        )
+        universal_records = ext_payload["universal_records"]
+        student_records = ext_payload["student_records"]
+        if ext_payload["contains_private_srn_table"] and student_records:
+            chunks = ext_payload["safe_chunks"]
+            warnings.append(
+                f"Detected {len(student_records)} private per-SRN row(s); routed cleanly to SRN-locked student_records and hidden from shared public search."
+            )
+
+    search_questions = generate_search_questions(
+        doc_category=detected_cat,
+        title=title,
+        scope=scope,
+        timetable_entries=timetable_entries,
+        exam_seating_entries=exam_seating_entries,
+        calendar_entries=calendar_entries,
+        universal_records=universal_records,
+        student_records=student_records,
+    )
 
     avg_ocr_conf = round(sum(ocr_confs) / len(ocr_confs), 1) if ocr_confs else None
     duration_ms = int((time.perf_counter() - started) * 1000)
@@ -550,7 +599,7 @@ def process_document_locally(
     needs_ai_structuring = (
         (detected_cat == "timetable" and not timetable_entries)
         or (detected_cat == "exam_seating" and not exam_seating_entries)
-        or (detected_cat == "unclassified")
+        or (detected_cat == "unclassified" and not universal_records and not student_records)
         or bool(unreadable_sections)
     )
     est_in_tokens = max(250, min(12000, len(raw_extracted_text) // 4 + 350))
@@ -560,7 +609,7 @@ def process_document_locally(
         f"Locally extracted {page_or_sheet_count} page(s)/sheet(s), "
         f"{extracted_chars} digital chars, {ocr_chars} OCR chars"
         + (f" ({avg_ocr_conf}% avg OCR conf)" if avg_ocr_conf is not None else "")
-        + "."
+        + f" · {len(search_questions)} search cue(s)."
     )
 
     return {
@@ -571,6 +620,13 @@ def process_document_locally(
         "sha256_hash": sha256_hash,
         "detected_category": detected_cat,
         "classification_confidence": cls_conf,
+        "mismatch_warning": mismatch_warning,
+        "department": scope.get("department"),
+        "semester": scope.get("semester"),
+        "section": scope.get("section"),
+        "academic_year": scope.get("academic_year"),
+        "effective_date": scope.get("effective_date"),
+        "structured_payload": scope,
         "processing_source": "local_mac+ollama" if ollama_summary else "local_mac",
         "processing_duration_ms": duration_ms,
         "page_or_sheet_count": page_or_sheet_count,
@@ -587,6 +643,8 @@ def process_document_locally(
         "exam_seating_entries": exam_seating_entries,
         "academic_calendar_entries": calendar_entries,
         "universal_records": universal_records,
+        "student_records": student_records,
+        "search_questions": search_questions,
         "summary_text": summary_text,
         "gemini_recommendation": {
             "recommended": needs_ai_structuring,

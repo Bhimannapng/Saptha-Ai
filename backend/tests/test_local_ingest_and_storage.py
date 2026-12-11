@@ -384,3 +384,178 @@ def test_cloud_universal_seating_layout_map_unnest_and_room_only_answer(monkeypa
     assert "A309" in answer
     assert "Room allotment" in answer
     assert "Seat TBA" not in answer
+
+
+def test_universal_document_management_privacy_isolation_and_hybrid_search(monkeypatch) -> None:
+    """Verify template download, title mismatch, proctor lookup, SRN privacy locker, IST exam date filter, archive/replace, and 0-token search."""
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.main import create_app
+    from app.services.chat_service import clear_qa_cache
+    from app.services.schedule_engine import get_ist_now
+    from tests.test_saptha_ai import FakeAIEngine, InMemoryRepo
+
+    clear_qa_cache()
+    settings = Settings(database_url="", gemini_api_key="test-key", admin_email_allowlist="bhimanna2006@gmail.com")
+    repo = InMemoryRepo(srn_regex=settings.srn_regex)
+    ai = FakeAIEngine()
+    app = create_app(custom_repo=repo, custom_ai_engine=ai)
+
+    tokens = {
+        "stu_a": {"uid": "fb_stu_a", "email": "a@gmail.com", "email_verified": True},
+        "stu_b": {"uid": "fb_stu_b", "email": "b@gmail.com", "email_verified": True},
+        "admin": {"uid": "fb_adm", "email": "bhimanna2006@gmail.com", "email_verified": True},
+    }
+    monkeypatch.setattr("app.security.auth.verify_firebase_id_token", lambda tok, _s: tokens[tok])
+    client = TestClient(app)
+    admin_h = {"Authorization": "Bearer admin"}
+    stu_a_h = {"Authorization": "Bearer stu_a"}
+    stu_b_h = {"Authorization": "Bearer stu_b"}
+
+    client.put(
+        "/api/student/profile",
+        headers=stu_a_h,
+        json={"full_name": "Aarav Sharma", "branch": "CSE", "semester": 3, "section": "CSE04", "srn": "25SUUBECS0210"},
+    )
+    client.put(
+        "/api/student/profile",
+        headers=stu_b_h,
+        json={"full_name": "Diya Rao", "branch": "CSE", "semester": 3, "section": "CSE02", "srn": "25SUUBECS0999"},
+    )
+
+    # 1. Optional Recommended Template Download (admin only)
+    assert client.get("/api/admin/template?format=xlsx", headers=stu_a_h).status_code == 403
+    tpl_x = client.get("/api/admin/template?format=xlsx", headers=admin_h)
+    assert tpl_x.status_code == 200
+    assert tpl_x.content[:2] == b"PK"
+    tpl_d = client.get("/api/admin/template?format=docx", headers=admin_h)
+    assert tpl_d.status_code == 200
+    assert tpl_d.content[:2] == b"PK"
+
+    # 2. Title-vs-Content Mismatch triggers needs_review
+    mismatch_csv = b"SRN,Room,Seat\n25SUUBECS0210,A309,B-14\n"
+    mis_res = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "CSE 04 Proctor Details", "allow_gemini_fallback": "false"},
+        files={"file": ("upload.csv", mismatch_csv, "text/csv")},
+    )
+    assert mis_res.status_code == 200
+    mis_doc = mis_res.json()["document"]
+    assert mis_doc["status"] == "needs_review"
+    assert mis_doc["mismatch_warning"]
+
+    # 3. Proctor Directory -> auto-detect + approve -> publish -> 0-token section-scoped lookup
+    proctor_csv = (
+        b"Proctor Name,Department,Section,Email,Phone,Office\n"
+        b"Dr. Kavitha R,CSE,CSE 04,kavitha@snpsu.edu.in,9845012345,Block A Cabin 204\n"
+        b"Prof. Mahesh K,CSE,CSE 02,mahesh@snpsu.edu.in,9845099999,Block B Room 105\n"
+    )
+    up_proc = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "CSE 04 & 02 Proctor Directory", "description": "Department faculty mentors"},
+        files={"file": ("proctors.csv", proctor_csv, "text/csv")},
+    )
+    assert up_proc.status_code == 200
+    proc_doc = up_proc.json()["document"]
+    assert proc_doc["doc_category"] == "proctor_directory"
+    assert len(proc_doc["search_questions"]) >= 1
+
+    appr = client.post(f"/api/admin/documents/{proc_doc['id']}/approve", headers=admin_h)
+    assert appr.status_code == 200
+    assert appr.json()["document"]["status"] == "approved"
+
+    pub_proc = client.post(f"/api/admin/documents/{proc_doc['id']}/publish", headers=admin_h)
+    assert pub_proc.status_code == 200
+    assert pub_proc.json()["document"]["status"] == "published"
+
+    ask_proc = client.post("/api/student/ask", headers=stu_a_h, json={"question": "Who is my proctor?"})
+    assert ask_proc.status_code == 200
+    assert ask_proc.json()["used_ai"] is False
+    assert "Kavitha" in ask_proc.json()["answer"]
+    assert "Block A Cabin 204" in ask_proc.json()["answer"]
+    assert "Mahesh" not in ask_proc.json()["answer"]
+
+    # 4. Private Student Locker (`student_records`) strict SRN privacy isolation
+    fee_csv = (
+        b"SRN,Student Name,Fee Status,Pending Amount,As Of Date\n"
+        b"25SUUBECS0210,Aarav Sharma,Pending,Rs. 18500,2026-12-10\n"
+        b"25SUUBECS0999,Diya Rao,Paid,0,2026-12-10\n"
+    )
+    up_fee = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "auto", "title": "Pending Tuition Fees List Dec 2026"},
+        files={"file": ("fees.csv", fee_csv, "text/csv")},
+    )
+    assert up_fee.status_code == 200
+    fee_doc = up_fee.json()["document"]
+    assert len(fee_doc["student_records"]) == 2
+    client.post(f"/api/admin/documents/{fee_doc['id']}/publish", headers=admin_h)
+
+    ask_fee_a = client.post("/api/student/ask", headers=stu_a_h, json={"question": "What are my pending college fees?"})
+    assert ask_fee_a.status_code == 200
+    assert ask_fee_a.json()["used_ai"] is False
+    assert "18500" in ask_fee_a.json()["answer"]
+
+    ask_fee_b = client.post("/api/student/ask", headers=stu_b_h, json={"question": "What are my pending fees for 25SUUBECS0210?"})
+    assert ask_fee_b.status_code == 200
+    assert "18500" not in ask_fee_b.json()["answer"]
+    assert "Paid" in ask_fee_b.json()["answer"]
+
+    # 5. Exam Seating strict IST date filter ("today ia seating" vs "tomor ia seatng")
+    tmrw_iso = (get_ist_now(settings.app_timezone).date() + timedelta(days=1)).isoformat()
+    seat_csv = (
+        "Exam,Date,Time,SRN,Room,Seat,Subject\n"
+        f"IA-2,{tmrw_iso},14:00,25SUUBECS0210,B205,C-09,Data Structures\n"
+    ).encode("utf-8")
+    up_seat = client.post(
+        "/api/admin/documents/upload",
+        headers=admin_h,
+        data={"doc_category": "exam_seating", "title": "Tomorrow IA Seating"},
+        files={"file": ("ia_tmrw.csv", seat_csv, "text/csv")},
+    )
+    client.post(f"/api/admin/documents/{up_seat.json()['document']['id']}/publish", headers=admin_h)
+
+    ask_today = client.post("/api/student/ask", headers=stu_a_h, json={"question": "today ia seating"})
+    ask_tomor = client.post("/api/student/ask", headers=stu_a_h, json={"question": "tomor ia seatng"})
+    assert ask_today.status_code == 200 and ask_tomor.status_code == 200
+    assert "No exam seating is scheduled for **Today" in ask_today.json()["answer"]
+    assert "B205" in ask_tomor.json()["answer"]
+
+    # 6. Pre-DB greeting + off-topic refusal + Archive & Replace workflow
+    g_res = client.post("/api/student/ask", headers=stu_a_h, json={"question": "hii"})
+    assert g_res.json()["used_ai"] is False
+    o_res = client.post("/api/student/ask", headers=stu_a_h, json={"question": "Who will win the cricket match tomorrow?"})
+    assert o_res.json()["used_ai"] is False
+    assert "Saptha AI" in o_res.json()["answer"]
+
+    # Replace proctor doc -> archives v1 safely and stages replacement doc cleanly, then publish & archive v2
+    rep_csv = (
+        b"Proctor Name,Department,Section,Email,Office\n"
+        b"Dr. Meera N,CSE,CSE 04,meera@snpsu.edu.in,Block C 301\n"
+    )
+    rep_res = client.post(
+        f"/api/admin/documents/{proc_doc['id']}/replace",
+        headers=admin_h,
+        data={"doc_category": "proctor_directory", "title": "CSE 04 Proctor Updated"},
+        files={"file": ("proctors_v2.csv", rep_csv, "text/csv")},
+    )
+    assert rep_res.status_code == 200
+    rep_doc_id = rep_res.json()["document"]["id"]
+    assert rep_doc_id != proc_doc["id"]
+    assert client.get(f"/api/admin/documents/{proc_doc['id']}", headers=admin_h).json()["status"] == "archived"
+
+    client.post(f"/api/admin/documents/{rep_doc_id}/publish", headers=admin_h)
+    ask_proc_v2 = client.post("/api/student/ask", headers=stu_a_h, json={"question": "Who is my procter?"})
+    assert "Meera" in ask_proc_v2.json()["answer"]
+    assert "Kavitha" not in ask_proc_v2.json()["answer"]
+
+    arch_res = client.post(f"/api/admin/documents/{rep_doc_id}/archive", headers=admin_h)
+    assert arch_res.status_code == 200
+    assert arch_res.json()["document"]["status"] == "archived"
+    assert arch_res.json()["document"]["is_published"] is False
+    assert ai.calls == 0

@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+from datetime import date
 import re
 import time
 from typing import Any
 
-from app.config import Settings
+from app.config import Settings, canonicalize_section
 from app.models import AskResponse, SourceReference
 from app.services.ai_engine import GeminiAIEngine, normalize_hhmm
-from app.services.domain_guard import evaluate_question_domain
+from app.services.domain_guard import OFF_TOPIC_POLITE_REPLY, evaluate_question_domain
 from app.services.schedule_engine import (
     DAY_NAMES,
     compute_exam_seating_snapshot,
     compute_timetable_snapshot,
     find_class_at_time,
     format_12h,
+    get_ist_now,
+    resolve_requested_calendar_date,
 )
 
 
@@ -48,6 +51,83 @@ _CACHE_MAX_ITEMS = 128
 def clear_qa_cache() -> None:
     """Clear response cache whenever documents are published, updated, or deleted."""
     _AI_RESPONSE_CACHE.clear()
+
+
+_TYPO_SHORTHAND_MAP: tuple[tuple[str, str], ...] = (
+    (r"\b(tomor|tomo|tmrw|tmr|tmw|tomrw|tommorow|tomorow|2moro|2mrw)\b", "tomorrow"),
+    (r"\b(tdy|tday|2day|tody)\b", "today"),
+    (r"\b(yest|yday|yestrday)\b", "yesterday"),
+    (r"\b(seatng|seatin|seting|siting)\b", "seating"),
+    (r"\b(timtable|time table|tmetable|ttable|timetabl|tt)\b", "timetable"),
+    (r"\b(syllbus|sylabus|syallbus|syllabys)\b", "syllabus"),
+    (r"\b(procter|proctar|proctorr|prctor)\b", "proctor"),
+    (r"\b(holliday|holidyas|holidy|holday)\b", "holiday"),
+    (r"\b(attndance|attendence|atendance|attnd)\b", "attendance"),
+    (r"\b(fess|feess)\b", "fees"),
+    (r"\bexms\b", "exams"),
+    (r"\bexm\b", "exam"),
+    (r"\bnxt\b", "next"),
+    (r"\b(cls|clss)\b", "class"),
+    (r"\brm\b", "room"),
+    (r"\bcalender\b", "calendar"),
+    (r"\bschdule\b", "schedule"),
+    (r"\bnotcie\b", "notice"),
+    (r"\bciruclar\b", "circular"),
+)
+
+
+def _normalize_student_question(question: str) -> str:
+    """Fix common student typos and chat shorthand cleanly before domain & fast-path checks."""
+    text = re.sub(r"\s+", " ", (question or "").strip())
+    for pat, repl in _TYPO_SHORTHAND_MAP:
+        text = re.sub(pat, repl, text, flags=re.IGNORECASE)
+    return text
+
+
+def _expand_subject_nicknames(q_norm: str, tt_rows: list[dict[str, Any]]) -> str:
+    """Append matching full subject names from the student's timetable for shorthand acronyms like 'DBMS' or 'OS'."""
+    low = q_norm.lower()
+    skip = {"and", "of", "for", "in", "with", "to", "the", "lab", "laboratory", "using"}
+    extra_terms: list[str] = []
+    seen_subjects: set[str] = set()
+    for row in tt_rows:
+        subj = str(row.get("subject_name") or "").strip()
+        if not subj or subj.lower() in seen_subjects:
+            continue
+        seen_subjects.add(subj.lower())
+        if subj.lower() in low:
+            continue
+        words = [w for w in re.findall(r"[a-z]+", subj.lower()) if w not in skip]
+        if len(words) >= 2:
+            acronym = "".join(w[0] for w in words)
+            if len(acronym) >= 2 and re.search(rf"\b{re.escape(acronym)}\b", low):
+                extra_terms.append(subj)
+    if extra_terms:
+        return f"{q_norm} ({' '.join(extra_terms[:3])})"
+    return q_norm
+
+
+def _detect_doc_category_hints(q_norm: str) -> list[str]:
+    """Identify likely university document categories for targeted DB ranking boosts."""
+    low = q_norm.lower()
+    hints: list[str] = []
+    if any(k in low for k in ("proctor", "mentor", "mentee", "pwm", "advisor")):
+        hints.extend(["proctor_directory", "faculty_info"])
+    if any(k in low for k in ("faculty", "professor", "teacher", "sir", "madam", "hod", "cabin", "office")):
+        hints.extend(["faculty_info", "proctor_directory"])
+    if any(k in low for k in ("fee", "fees", "tuition", "dues", "pending", "scholarship", "challan", "receipt", "fine", "hostel")):
+        hints.extend(["fee_rules", "notice", "circular"])
+    if any(k in low for k in ("holiday", "holidays", "working day", "vacation", "calendar", "commencement", "reopening", "last working")):
+        hints.extend(["academic_calendar", "notice"])
+    if any(k in low for k in ("exam", "exams", "ia", "cie", "see", "hall ticket", "revaluation", "backlog", "seat", "seating")):
+        hints.extend(["exam_document", "exam_seating", "exam_timetable", "notice"])
+    if any(k in low for k in ("syllabus", "module", "unit", "credits")):
+        hints.append("syllabus")
+    if any(k in low for k in ("notice", "circular", "rules", "ordinance", "regulation", "bonafide")):
+        hints.extend(["notice", "circular", "rules"])
+    if any(k in low for k in ("notes", "question bank", "assignment", "submission", "important questions")):
+        hints.extend(["subject_notes", "question_bank", "assignment"])
+    return list(dict.fromkeys(hints))
 
 
 def _format_class_block(cls: dict[str, Any], header: str) -> str:
@@ -109,7 +189,12 @@ def _try_fast_path(
     tt_refs = [SourceReference(**s) for s in tt["sources"]]
     exam_refs = [SourceReference(**s) for s in exam["sources"]]
 
-    is_seating_query = any(w in q for w in ("seat", "seating", "hall ticket", "srn")) or (
+    has_non_seating_topic = any(
+        w in q for w in ("fee", "fees", "dues", "pending", "challan", "scholarship", "hostel", "attendance", "marks", "cgpa", "sgpa", "proctor", "mentor")
+    )
+    is_seating_query = any(w in q for w in ("seat", "seating", "hall ticket")) or (
+        "srn" in q and not has_non_seating_topic
+    ) or (
         "exam" in q and any(w in q for w in ("where", "room", "seat", "hall", "which"))
     )
     is_next_class = any(
@@ -125,7 +210,7 @@ def _try_fast_path(
         )
     )
 
-    # 1. Exam seating lookup (strictly SRN-based, never guessed)
+    # 1. Exam seating lookup (strictly SRN-based, date-filtered, never guessed)
     if is_seating_query and not is_next_class:
         if not exam["has_seating"]:
             return (
@@ -134,14 +219,41 @@ def _try_fast_path(
                 "unavailable",
                 [],
             )
-        target_rows = exam["tomorrow"] if "tomorrow" in q else (exam["upcoming"] or exam["all_entries"])
-        if "tomorrow" in q and not target_rows:
-            return (
-                f"No exam seating is scheduled for tomorrow for your SRN (`{profile['srn']}`).",
-                "university_records",
-                exam_refs,
+        date_req = resolve_requested_calendar_date(q)
+        if date_req is not None:
+            target_date, target_label = date_req
+            target_iso = target_date.isoformat()
+            target_rows = list(exam.get("by_date", {}).get(target_iso, []))
+        else:
+            target_label = ""
+            target_iso = ""
+            target_rows = list(exam["upcoming"] or exam["all_entries"])
+
+        # Narrow by named subject/code if query mentions one present in seating rows
+        query_words = {w for w in re.findall(r"[a-z0-9]{3,}", q) if w not in {"exam", "exams", "seat", "seating", "room", "hall", "where", "today", "tomorrow", "yesterday", "what", "which", "this", "next", "with", "from"}}
+        if target_rows and query_words:
+            subj_filtered = [
+                r
+                for r in target_rows
+                if any(
+                    w in f"{r.get('subject_name') or ''} {r.get('subject_code') or ''} {r.get('exam_name') or ''}".lower()
+                    for w in query_words
+                )
+            ]
+            if subj_filtered:
+                target_rows = subj_filtered
+
+        if date_req is not None and not target_rows:
+            msg = f"No exam seating is scheduled for **{target_label}** (`{target_iso}`) for your SRN (`{profile['srn']}`)."
+            other_dates = sorted(
+                {str(r.get("exam_date")) for r in exam.get("upcoming", []) if r.get("exam_date") and str(r.get("exam_date")) != target_iso}
             )
-        lines = [f"Here is the verified exam seating for **{profile['full_name']}** (`{profile['srn']}`):"]
+            if other_dates:
+                msg += f"\n\nYour upcoming scheduled exam date(s) on file: {', '.join(other_dates[:3])}."
+            return msg, "university_records", exam_refs
+
+        header_suffix = f" ({target_label})" if date_req is not None else ""
+        lines = [f"Here is the verified exam seating for **{profile['full_name']}** (`{profile['srn']}`){header_suffix}:"]
         for row in target_rows[:8]:
             subj = row.get("subject_name") or row.get("exam_name") or "Exam"
             if row.get("subject_code"):
@@ -295,13 +407,271 @@ def _try_fast_path(
     return None
 
 
-def _build_cache_key(profile: dict[str, Any], universal_ctx: dict[str, Any], question: str) -> str:
+def _try_private_student_records_fast_path(
+    q_norm: str,
+    profile: dict[str, Any],
+    student_rows: list[dict[str, Any]],
+) -> tuple[str, str, list[SourceReference]] | None:
+    """Answer strictly SRN-locked personal fee/attendance/marks queries directly from student_records."""
+    if not student_rows:
+        return None
+    low = q_norm.lower()
+    is_policy_only = any(w in low for w in ("rule", "rules", "policy", "guideline", "guidelines", "eligibility")) and "my " not in low and "pending" not in low
+    if is_policy_only:
+        return None
+
+    wants_fee = any(w in low for w in ("fee", "fees", "dues", "pending", "challan", "receipt", "fine", "tuition", "hostel", "transport", "scholarship"))
+    wants_att = "attendance" in low
+    wants_marks = any(w in low for w in ("marks", "score", "result", "results", "cgpa", "sgpa", "backlog"))
+    if not (wants_fee or wants_att or wants_marks):
+        return None
+
+    matched = [
+        r
+        for r in student_rows
+        if (
+            (wants_fee and "fee" in str(r.get("record_category") or "").lower())
+            or (wants_att and "att" in str(r.get("record_category") or "").lower())
+            or (wants_marks and any(k in str(r.get("record_category") or "").lower() for k in ("mark", "result", "grade")))
+        )
+    ]
+    if not matched:
+        matched = student_rows
+
+    lines = [f"Verified personal record(s) for **{profile['full_name']}** (`{profile['srn']}`):"]
+    refs: list[SourceReference] = []
+    seen_doc: set[str] = set()
+    for r in matched[:6]:
+        cat = str(r.get("record_category") or "student_record").replace("_", " ").title()
+        parts: list[str] = []
+        if r.get("title"):
+            parts.append(str(r["title"]))
+        if r.get("status_value"):
+            parts.append(f"**Status:** {r['status_value']}")
+        if r.get("amount_or_metric"):
+            parts.append(f"**Amount / Metric:** {r['amount_or_metric']}")
+        if r.get("as_of_date"):
+            parts.append(f"**As of:** {r['as_of_date']}")
+        details = r.get("data") or r.get("details") or {}
+        if isinstance(details, dict):
+            extra_items = [
+                f"{k.replace('_', ' ').title()}: {v}"
+                for k, v in details.items()
+                if v not in (None, "", "None") and k.lower() not in {"srn", "usn"}
+            ]
+            if extra_items:
+                parts.append(" | ".join(extra_items[:8]))
+        lines.append(f"- **{cat}** — " + (" · ".join(parts) if parts else "Record on file"))
+        did = str(r.get("document_id") or "")
+        if did and did not in seen_doc:
+            seen_doc.add(did)
+            loc_parts = []
+            if r.get("source_sheet"):
+                loc_parts.append(f"Sheet {r['source_sheet']}")
+            if r.get("source_row"):
+                loc_parts.append(f"Row {r['source_row']}")
+            refs.append(
+                SourceReference(
+                    document_id=did,
+                    title=r.get("document_title") or "Student Record Sheet",
+                    doc_category=str(r.get("doc_category") or "fee_rules"),
+                    version_number=int(r.get("version_number") or 1),
+                    source_location=", ".join(loc_parts) if loc_parts else None,
+                )
+            )
+    return "\n".join(lines), "university_records", refs
+
+
+def _try_universal_structured_fast_path(
+    q_norm: str,
+    profile: dict[str, Any],
+    universal_ctx: dict[str, Any],
+    tz_name: str,
+) -> tuple[str, str, list[SourceReference]] | None:
+    """Zero-token deterministic formatting for Proctor Directory, Faculty Info & Academic Calendar."""
+    q_low = q_norm.lower()
+    records = universal_ctx.get("records", [])
+
+    def _ref_from_rec(r: dict[str, Any], default_title: str, default_cat: str) -> SourceReference:
+        loc_parts = []
+        if r.get("source_sheet"):
+            loc_parts.append(f"Sheet {r['source_sheet']}")
+        if r.get("source_page"):
+            loc_parts.append(f"Page {r['source_page']}")
+        if r.get("source_row"):
+            loc_parts.append(f"Row {r['source_row']}")
+        return SourceReference(
+            document_id=str(r.get("document_id") or ""),
+            title=r.get("document_title") or default_title,
+            doc_category=str(r.get("record_type") or default_cat),
+            version_number=int(r.get("version_number") or 1),
+            source_location=", ".join(loc_parts) if loc_parts else None,
+        )
+
+    # A. Proctor Directory lookup scoped by SRN / Section / Branch
+    if any(k in q_low for k in ("proctor", "mentor", "mentee", "pwm")):
+        proctor_recs = [r for r in records if r.get("record_type") == "proctor_directory"]
+        if proctor_recs:
+            student_srn = str(profile.get("srn") or "").upper()
+            student_sec_canon = re.sub(r"[^A-Z0-9]", "", canonicalize_section(profile.get("section", "")).upper())
+            student_branch_low = str(profile.get("branch") or "").lower()
+            scored: list[tuple[int, dict[str, Any]]] = []
+            for r in proctor_recs:
+                det = r.get("details") if isinstance(r.get("details"), dict) else {}
+                blob = f"{r.get('title') or ''} {det}".upper()
+                assigned_raw = det.get("assigned_sections") or det.get("assigned_section") or r.get("section") or ""
+                assigned_sec_canon = re.sub(r"[^A-Z0-9]", "", canonicalize_section(str(assigned_raw)).upper())
+                if student_srn and student_srn in blob:
+                    scored.append((3, r))
+                elif student_sec_canon and assigned_sec_canon and (
+                    student_sec_canon == assigned_sec_canon or student_sec_canon in assigned_sec_canon
+                ):
+                    scored.append((2, r))
+                elif not assigned_sec_canon or (student_branch_low and student_branch_low in str(r.get("department") or det.get("department") or "").lower()):
+                    scored.append((1, r))
+            if scored:
+                top_score = max(s for s, _ in scored)
+                best = [r for s, r in scored if s == top_score][:5]
+                lines = [f"**Published Proctor Details** ({profile['branch']} · {profile['section']}):"]
+                refs: list[SourceReference] = []
+                seen: set[str] = set()
+                for r in best:
+                    det = r.get("details") if isinstance(r.get("details"), dict) else {}
+                    name = det.get("proctor_name") or r.get("title") or "Proctor"
+                    row_parts = [f"**{name}**"]
+                    if det.get("department") or r.get("department"):
+                        row_parts.append(f"Dept: {det.get('department') or r.get('department')}")
+                    sec_disp = det.get("assigned_sections") or det.get("assigned_section") or r.get("section")
+                    if sec_disp:
+                        row_parts.append(f"Section: {sec_disp}")
+                    if det.get("assigned_srns"):
+                        row_parts.append(f"SRNs: {det['assigned_srns']}")
+                    if det.get("email"):
+                        row_parts.append(f"Email: {det['email']}")
+                    if det.get("contact") or det.get("phone"):
+                        row_parts.append(f"Contact: {det.get('contact') or det.get('phone')}")
+                    if det.get("office_location") or det.get("cabin"):
+                        row_parts.append(f"Office: {det.get('office_location') or det.get('cabin')}")
+                    lines.append("- " + " | ".join(row_parts))
+                    did = str(r.get("document_id") or "")
+                    if did and did not in seen:
+                        seen.add(did)
+                        refs.append(_ref_from_rec(r, "Proctor Directory", "proctor_directory"))
+                return "\n".join(lines), "university_records", refs
+
+    # B. Faculty Directory lookup by name or department
+    if any(k in q_low for k in ("faculty", "professor", "teacher", "hod", "cabin", "office", "contact", "email", "phone")):
+        fac_recs = [r for r in records if r.get("record_type") in ("faculty_info", "faculty_directory")]
+        if fac_recs:
+            q_tokens = {w for w in re.findall(r"[a-z]{3,}", q_low) if w not in {"who", "what", "where", "how", "can", "faculty", "professor", "teacher", "contact", "email", "phone", "office", "cabin", "details", "show", "tell"}}
+            matched_fac = [
+                r
+                for r in fac_recs
+                if not q_tokens
+                or any(tok in f"{r.get('title') or ''} {r.get('details') or ''}".lower() for tok in q_tokens)
+            ][:6]
+            if matched_fac:
+                lines = [f"**Published Faculty Directory** ({profile['branch']}):"]
+                refs_fac: list[SourceReference] = []
+                seen_f: set[str] = set()
+                for r in matched_fac:
+                    det = r.get("details") if isinstance(r.get("details"), dict) else {}
+                    name = det.get("faculty_name") or r.get("title") or "Faculty"
+                    row_parts = [f"**{name}**"]
+                    if det.get("designation"):
+                        row_parts.append(str(det["designation"]))
+                    if det.get("department") or r.get("department"):
+                        row_parts.append(f"Dept: {det.get('department') or r.get('department')}")
+                    if det.get("subjects"):
+                        row_parts.append(f"Subjects: {det['subjects']}")
+                    if det.get("email"):
+                        row_parts.append(f"Email: {det['email']}")
+                    if det.get("contact") or det.get("phone"):
+                        row_parts.append(f"Contact: {det.get('contact') or det.get('phone')}")
+                    if det.get("office_location") or det.get("cabin"):
+                        row_parts.append(f"Cabin: {det.get('office_location') or det.get('cabin')}")
+                    lines.append("- " + " | ".join(row_parts))
+                    did = str(r.get("document_id") or "")
+                    if did and did not in seen_f:
+                        seen_f.add(did)
+                        refs_fac.append(_ref_from_rec(r, "Faculty Directory", "faculty_info"))
+                return "\n".join(lines), "university_records", refs_fac
+
+    # C. Academic Calendar lookup (with IST date filtering when asked e.g. 'is tomorrow a holiday?')
+    cal_recs = [r for r in records if r.get("record_type") == "academic_calendar"]
+    if cal_recs and any(
+        k in q_low
+        for k in (
+            "academic calendar",
+            "holiday",
+            "holidays",
+            "working day",
+            "commencement",
+            "semester start",
+            "last working day",
+            "vacation",
+            "reopening",
+        )
+    ):
+        date_req = resolve_requested_calendar_date(q_norm, tz_name=tz_name)
+        cal_refs: list[SourceReference] = []
+        seen_doc: set[str] = set()
+        for r in cal_recs:
+            did = str(r.get("document_id") or "")
+            if did and did not in seen_doc:
+                seen_doc.add(did)
+                cal_refs.append(_ref_from_rec(r, "Academic Calendar", "academic_calendar"))
+
+        if date_req is not None:
+            target_iso = date_req[0].isoformat()
+            on_date = [r for r in cal_recs if str(r.get("event_date") or "") == target_iso]
+            if on_date:
+                lines = [f"**Academic Calendar Event on {date_req[1]}** (`{target_iso}`):"]
+                for r in on_date[:5]:
+                    det = r.get("details") or {}
+                    ev_type = str(det.get("event_type") or "academic").upper() if isinstance(det, dict) else "ACADEMIC"
+                    lines.append(f"- **{target_iso}** [{ev_type}] — {r.get('title')}")
+                return "\n".join(lines), "university_records", cal_refs
+            if any(r.get("event_date") for r in cal_recs):
+                lines = [
+                    f"No holiday or special academic calendar event is listed for **{date_req[1]}** (`{target_iso}`) on the published calendar."
+                ]
+                for r in cal_recs[:4]:
+                    dt = r.get("event_date") or "Date TBA"
+                    lines.append(f"- Nearby/Published Event: **{dt}** — {r.get('title')}")
+                return "\n".join(lines), "university_records", cal_refs
+
+        lines = [f"**Published Academic Calendar Events** ({profile['branch']} · Sem {profile['semester']}):"]
+        for r in cal_recs[:10]:
+            dt = r.get("event_date") or "Date TBA"
+            det = r.get("details") or {}
+            ev_type = str(det.get("event_type") or "academic").upper() if isinstance(det, dict) else "ACADEMIC"
+            lines.append(f"- **{dt}** [{ev_type}] — {r.get('title')}")
+        return "\n".join(lines), "university_records", cal_refs
+
+    return None
+
+
+def _build_cache_key(
+    profile: dict[str, Any],
+    universal_ctx: dict[str, Any],
+    question: str,
+    today_iso: str,
+) -> str:
     doc_sig = ",".join(
         f"{c.get('document_id')}:v{c.get('version_number')}"
         for c in universal_ctx.get("sources", [])
     )
     norm_q = re.sub(r"\s+", " ", question.lower().strip())
-    return f"{profile['branch']}|S{profile['semester']}|{profile['section']}|{doc_sig}|{norm_q}"
+    is_time_sensitive = bool(
+        re.search(
+            r"\b(today|tomorrow|yesterday|next|now|current|upcoming|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+            norm_q,
+        )
+    )
+    date_part = f"|date:{today_iso}" if is_time_sensitive else ""
+    srn_part = f"|srn:{profile['srn']}" if universal_ctx.get("student_records") else ""
+    return f"{profile['branch']}|S{profile['semester']}|{profile['section']}{date_part}{srn_part}|{doc_sig}|{norm_q}"
 
 
 def answer_question(
@@ -312,32 +682,63 @@ def answer_question(
     ai_engine: GeminiAIEngine,
     settings: Settings,
 ) -> AskResponse:
-    """Answer a student's question: domain guard -> deterministic DB fast path -> universal search -> Gemini."""
+    """Answer a student's question: normalize -> pre-DB domain guard -> deterministic fast paths -> hybrid search -> Gemini."""
+    ist_now = get_ist_now(settings.app_timezone)
+    today_iso = ist_now.date().isoformat()
+    ist_readable = ist_now.strftime("%A, %d %b %Y, %I:%M %p IST")
+    q_norm = _normalize_student_question(question)
+
+    # Layer 0: Instant zero-DB greeting fast exit
+    quick_guard = evaluate_question_domain(q_norm)
+    if quick_guard.category == "greeting" and quick_guard.reply:
+        return AskResponse(
+            answer=quick_guard.reply,
+            source_type="university_records",
+            used_ai=False,
+            model_used=None,
+            references=[],
+            ist_timestamp=ist_readable,
+        )
+
+    # Auto-learn published university keywords & search cues (plus student's own subjects) before rejecting off-topic queries
+    catalog = repo.get_published_search_catalog() if hasattr(repo, "get_published_search_catalog") else {"titles": [], "cues": []}
     tt_rows = repo.get_active_timetable_for_student(
         branch=profile["branch"],
         semester=int(profile["semester"]),
         section=profile["section"],
     )
-    exam_rows = repo.get_active_exam_seating_for_srn(profile["srn"])
-
-    tt_snapshot = compute_timetable_snapshot(tt_rows, tz_name=settings.app_timezone)
-    exam_snapshot = compute_exam_seating_snapshot(exam_rows, tz_name=settings.app_timezone)
-
     known_subjects = {r["subject_name"] for r in tt_rows if r.get("subject_name")} | {
         r["subject_code"] for r in tt_rows if r.get("subject_code")
     }
-    guard = evaluate_question_domain(question, known_subjects=known_subjects)
-    if guard.category in ("greeting", "off_topic") and guard.reply:
+    guard = evaluate_question_domain(
+        q_norm,
+        known_subjects=known_subjects,
+        known_doc_titles=catalog.get("titles", []),
+        known_search_cues=catalog.get("question_cues", catalog.get("cues", [])),
+    )
+    if guard.category == "off_topic":
         return AskResponse(
-            answer=guard.reply,
-            source_type="university_records" if guard.category == "greeting" else "unavailable",
+            answer=guard.reply or OFF_TOPIC_POLITE_REPLY,
+            source_type="unavailable",
             used_ai=False,
             model_used=None,
             references=[],
-            ist_timestamp=tt_snapshot["ist_readable"],
+            ist_timestamp=ist_readable,
         )
 
-    fast = _try_fast_path(question, profile, tt_rows, tt_snapshot, exam_snapshot)
+    exam_rows = repo.get_active_exam_seating_for_srn(profile["srn"])
+    student_private_rows = (
+        repo.get_active_student_records_for_srn(profile["srn"])
+        if hasattr(repo, "get_active_student_records_for_srn")
+        else []
+    )
+    tt_snapshot = compute_timetable_snapshot(tt_rows, tz_name=settings.app_timezone)
+    exam_snapshot = compute_exam_seating_snapshot(exam_rows, tz_name=settings.app_timezone)
+
+    # Layer 2 & 3 Fast Paths: Timetable, IST-Date Exam Seating, and SRN-locked Private Student Records
+    fast = _try_fast_path(q_norm, profile, tt_rows, tt_snapshot, exam_snapshot)
+    if fast is None:
+        fast = _try_private_student_records_fast_path(q_norm, profile, student_private_rows)
     if fast is not None:
         answer_text, source_type, refs = fast
         return AskResponse(
@@ -349,62 +750,43 @@ def answer_question(
             ist_timestamp=tt_snapshot["ist_readable"],
         )
 
-    # Retrieve relevant chunks & structured JSONB records when repository supports universal search
-    universal_ctx: dict[str, Any] = {"records": [], "chunks": [], "sources": [], "conflicts": []}
+    # Layer 4: Multi-signal Neon search (question index + pg_trgm + FTS + category/scope boost)
+    search_query = _expand_subject_nicknames(q_norm, tt_rows)
+    doc_category_hints = set(_detect_doc_category_hints(q_norm))
+    universal_ctx: dict[str, Any] = {"records": [], "chunks": [], "search_hits": [], "sources": [], "conflicts": []}
     if hasattr(repo, "search_universal_context"):
-        universal_ctx = repo.search_universal_context(
-            query=question,
-            branch=profile["branch"],
-            semester=int(profile["semester"]),
-            section=profile["section"],
-        )
+        try:
+            universal_ctx = repo.search_universal_context(
+                query=search_query,
+                branch=profile["branch"],
+                semester=int(profile["semester"]),
+                section=profile["section"],
+                doc_category_hints=doc_category_hints,
+            )
+        except TypeError:
+            universal_ctx = repo.search_universal_context(
+                query=search_query,
+                branch=profile["branch"],
+                semester=int(profile["semester"]),
+                section=profile["section"],
+            )
+    if student_private_rows and any(w in q_norm.lower() for w in ("fee", "fees", "dues", "pending", "attendance", "marks", "result", "hostel", "scholarship")):
+        universal_ctx["student_records"] = student_private_rows
 
-    # Check deterministic Academic Calendar fast path before spending Gemini tokens
-    q_low = question.lower()
-    cal_recs = [r for r in universal_ctx.get("records", []) if r.get("record_type") == "academic_calendar"]
-    if cal_recs and any(
-        k in q_low
-        for k in (
-            "academic calendar",
-            "holiday",
-            "holidays",
-            "commencement",
-            "semester start",
-            "last working day",
-            "vacation",
-            "reopening",
-        )
-    ):
-        lines = [f"**Published Academic Calendar Events** ({profile['branch']} · Sem {profile['semester']}):"]
-        cal_refs: list[SourceReference] = []
-        seen_doc: set[str] = set()
-        for r in cal_recs[:10]:
-            dt = r.get("event_date") or "Date TBA"
-            det = r.get("details") or {}
-            ev_type = str(det.get("event_type") or "academic").upper() if isinstance(det, dict) else "ACADEMIC"
-            lines.append(f"- **{dt}** [{ev_type}] — {r.get('title')}")
-            did = str(r.get("document_id") or "")
-            if did and did not in seen_doc:
-                seen_doc.add(did)
-                cal_refs.append(
-                    SourceReference(
-                        document_id=did,
-                        title=r.get("document_title") or "Academic Calendar",
-                        doc_category="academic_calendar",
-                        version_number=int(r.get("version_number") or 1),
-                        source_location=f"Row {r['source_row']}" if r.get("source_row") else None,
-                    )
-                )
+    univ_fast = _try_universal_structured_fast_path(q_norm, profile, universal_ctx, settings.app_timezone)
+    if univ_fast is not None:
+        answer_text, source_type, refs = univ_fast
         return AskResponse(
-            answer="\n".join(lines),
-            source_type="university_records",
+            answer=answer_text,
+            source_type=source_type,  # type: ignore[arg-type]
             used_ai=False,
             model_used=None,
-            references=cal_refs,
+            references=refs,
             ist_timestamp=tt_snapshot["ist_readable"],
         )
 
-    # Check if student explicitly asks about uploaded university docs/schedules/holidays when DB has nothing matching
+    # Honest unavailable message when student explicitly asks for university/personal facts not found in published DB
+    q_low = q_norm.lower()
     asks_for_doc_facts = any(
         w in q_low
         for w in (
@@ -420,10 +802,26 @@ def answer_question(
             "question bank",
             "attendance",
             "faculty",
+            "proctor",
+            "mentor",
+            "fee",
+            "fees",
+            "dues",
+            "pending",
+            "scholarship",
+            "hostel",
             "syllabus",
         )
     )
-    if asks_for_doc_facts and not universal_ctx["chunks"] and not universal_ctx["records"] and not tt_rows and not exam_rows:
+    if (
+        asks_for_doc_facts
+        and not universal_ctx.get("chunks")
+        and not universal_ctx.get("records")
+        and not universal_ctx.get("search_hits")
+        and not universal_ctx.get("student_records")
+        and not tt_rows
+        and not exam_rows
+    ):
         return AskResponse(
             answer=(
                 "No published university documents or records match that request yet for "
@@ -437,15 +835,15 @@ def answer_question(
             ist_timestamp=tt_snapshot["ist_readable"],
         )
 
-    # Safe TTL cache lookup for non-time-sensitive universal questions
-    cache_key = _build_cache_key(profile, universal_ctx, question)
+    # Safe IST-date & SRN-aware TTL cache lookup
+    cache_key = _build_cache_key(profile, universal_ctx, q_norm, today_iso=today_iso)
     now_ts = time.monotonic()
     cached = _AI_RESPONSE_CACHE.get(cache_key)
     if cached and (now_ts - cached[0]) < _CACHE_TTL_SECONDS:
         return cached[1].model_copy(update={"ist_timestamp": tt_snapshot["ist_readable"]})
 
     ai_result = ai_engine.answer_student_question(
-        question=question,
+        question=q_norm,
         student_profile=profile,
         timetable_context=tt_snapshot,
         seating_context=exam_snapshot,

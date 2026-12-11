@@ -36,17 +36,20 @@ UNIVERSAL_DOC_CATEGORIES: list[dict[str, str]] = [
     {"code": "timetable", "label": "Class Timetable"},
     {"code": "exam_seating", "label": "Exam Seating"},
     {"code": "exam_timetable", "label": "Exam Timetable"},
+    {"code": "exam_document", "label": "Examination Document / Instructions"},
+    {"code": "proctor_directory", "label": "Proctor Directory"},
     {"code": "academic_calendar", "label": "Academic Calendar"},
     {"code": "university_notice", "label": "University Notice"},
     {"code": "circular", "label": "Student Circular"},
+    {"code": "fee_rules", "label": "Fees & Financial Circular"},
     {"code": "subject_notes", "label": "Subject Notes"},
     {"code": "question_bank", "label": "Question Bank"},
     {"code": "assignment", "label": "Assignment"},
     {"code": "syllabus", "label": "Syllabus"},
     {"code": "attendance", "label": "Attendance Document"},
-    {"code": "faculty_info", "label": "Faculty Information"},
+    {"code": "faculty_info", "label": "Faculty Directory & Info"},
     {"code": "rules", "label": "University Rules & Regulations"},
-    {"code": "unclassified", "label": "Unclassified Document"},
+    {"code": "unclassified", "label": "General / Unclassified Document"},
 ]
 
 BRANCH_SECTION_PREFIXES: dict[str, str] = {

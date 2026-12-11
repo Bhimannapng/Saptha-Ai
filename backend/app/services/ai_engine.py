@@ -328,8 +328,8 @@ class GeminiAIEngine:
         system_instruction = (
             "You are Saptha AI, the official university intelligence assistant for Sapthagiri NPS University, Bengaluru.\n"
             "Strict Response Rules:\n"
-            "1. For university schedules, classes, exams, notices, syllabi, calendars, or rules, rely ONLY on the VERIFIED UNIVERSITY DATA and RELEVANT DOCUMENT CHUNKS provided.\n"
-            "2. NEVER invent classroom numbers, exam rooms, seat numbers, timings, dates, or faculty names.\n"
+            "1. For university schedules, classes, exams, proctors, faculty contacts, fee rules, private SRN student records, notices, syllabi, calendars, or rules, rely ONLY on the VERIFIED UNIVERSITY DATA and RELEVANT DOCUMENT CHUNKS provided.\n"
+            "2. NEVER invent classroom numbers, exam rooms, seat numbers, timings, dates, pending fee amounts, phone numbers, emails, or faculty names.\n"
             "3. If university data is missing for what the student asks, clearly say that the requested university record is unavailable.\n"
             "4. When answering general university-academic concepts not covered by uploaded documents, label them clearly as General Academic Guidance (not from university records).\n"
             "5. If conflicting active documents are noted, mention the conflict clearly with dates/versions rather than guessing.\n"
@@ -356,13 +356,18 @@ class GeminiAIEngine:
             },
             "exam_seating_summary": {
                 "has_seating": seating_context["has_seating"],
+                "today_exams": seating_context.get("today", []),
                 "upcoming_exams": seating_context["upcoming"],
                 "all_seating_for_srn": seating_context["all_entries"],
             },
         }
         if universal_context:
+            if universal_context.get("student_records"):
+                context_payload["student_private_records"] = universal_context["student_records"][:10]
             context_payload["relevant_university_records"] = universal_context.get("records", [])[:10]
             context_payload["relevant_document_chunks"] = universal_context.get("chunks", [])[:8]
+            if universal_context.get("search_hits"):
+                context_payload["relevant_search_questions"] = universal_context["search_hits"][:6]
             if universal_context.get("conflicts"):
                 context_payload["detected_conflicts"] = universal_context["conflicts"]
 

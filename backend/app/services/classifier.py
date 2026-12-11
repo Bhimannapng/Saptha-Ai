@@ -20,12 +20,13 @@ _CATEGORY_RULES: list[tuple[str, list[tuple[str, int]]]] = [
     (
         "exam_seating",
         [
-            (r"\bseating\s*(arrangement|plan|allotment)?\b", 5),
-            (r"\bseat\s*(no|number)\b", 4),
+            (r"\bseating\s*(arrangement|plan|allotment)?\b", 6),
+            (r"\bseat\s*(no|number)\b", 5),
+            (r"\bseat\b", 3),
             (r"\bhall\s*(ticket|no|number)\b", 3),
-            (r"\b\d{2}suu[a-z]{2,8}\d{3,4}\b", 4),
-            (r"\broom\s*(no|number)\b", 2),
-            (r"\binvigilator\b", 2),
+            (r"\b\d{2}suu[a-z]{2,8}\d{3,4}\b", 1),
+            (r"\broom\s*(no|number)?\b", 2),
+            (r"\binvigilator\b", 3),
         ],
     ),
     (
@@ -47,6 +48,35 @@ _CATEGORY_RULES: list[tuple[str, list[tuple[str, int]]]] = [
             (r"\b(cie|see|ia)\s*(exam|schedule|timetable)\b", 4),
             (r"\bqp\s*code\b", 3),
             (r"\b(forenoon|afternoon|fn|an)\b", 2),
+        ],
+    ),
+    (
+        "exam_document",
+        [
+            (r"\bexam(ination)?\s*(instructions|guidelines|rules|notification)\b", 5),
+            (r"\bhall\s*ticket\s*(instructions|rules)\b", 4),
+            (r"\bmalpractice\b", 4),
+            (r"\bquestion\s*paper\s*pattern\b", 3),
+        ],
+    ),
+    (
+        "proctor_directory",
+        [
+            (r"\bproctor\s*(directory|list|details|allotment|system)?\b", 6),
+            (r"\bmentor\s*(list|allotment|details)\b", 4),
+            (r"\bassigned\s*(sections?|students?|mentees?)\b", 3),
+        ],
+    ),
+    (
+        "fee_rules",
+        [
+            (r"\bfee\s*(structure|rules|circular|payment|status|dues|pending|balance|waiver)\b", 6),
+            (r"\bpending\s*(fees?|amount|dues|balance)\b", 6),
+            (r"\btuition\s*fees?\b", 5),
+            (r"\blate\s*fees?\b", 4),
+            (r"\bscholarship\b", 4),
+            (r"\bhostel\s*fees?\b", 4),
+            (r"\b(fees|challan|dues)\b", 3),
         ],
     ),
     (

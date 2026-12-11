@@ -59,13 +59,15 @@ class InMemoryRepo:
         self.exam_seating_entries: list[dict[str, Any]] = []
         self.academic_calendar_entries: list[dict[str, Any]] = []
         self.universal_records: list[dict[str, Any]] = []
+        self.student_records: list[dict[str, Any]] = []
+        self.document_search_index: list[dict[str, Any]] = []
         self.document_chunks: list[dict[str, Any]] = []
         self.usage_logs: list[dict[str, Any]] = []
         self.audit_logs: list[dict[str, Any]] = []
 
     def find_duplicate_document_by_hash(self, sha256_hash: str) -> dict[str, Any] | None:
         for d in self.documents.values():
-            if d["sha256_hash"] == sha256_hash and d["status"] in ("review_ready", "published"):
+            if d["sha256_hash"] == sha256_hash and d["status"] in ("extraction_completed", "needs_review", "review_ready", "approved", "published"):
                 return dict(d)
         return None
 
@@ -128,6 +130,11 @@ class InMemoryRepo:
         file_bytes: bytes,
         file_format: str | None = None,
         processing_source: str = "cloud",
+        description: str | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
     ) -> dict[str, Any]:
         doc_id = str(uuid.uuid4())
         ver_id = str(uuid.uuid4())
@@ -136,6 +143,14 @@ class InMemoryRepo:
             "id": doc_id,
             "doc_category": doc_category,
             "title": title,
+            "description": description,
+            "department": canonicalize_branch(department) if department else None,
+            "semester": semester,
+            "section": canonicalize_section(section, branch=department) if section else None,
+            "academic_year": academic_year,
+            "effective_date": None,
+            "mismatch_warning": None,
+            "structured_payload": {},
             "original_filename": original_filename,
             "mime_type": mime_type,
             "file_format": file_format,
@@ -204,6 +219,28 @@ class InMemoryRepo:
                 )
         return len([c for c in self.document_chunks if c["version_id"] == version_id])
 
+    def _save_student_records(self, version_id: str, records: list[dict[str, Any]] | None) -> int:
+        self.student_records = [r for r in self.student_records if r["version_id"] != version_id]
+        for r in records or []:
+            srn = (r.get("srn") or "").replace(" ", "").upper()
+            if not srn:
+                continue
+            self.student_records.append({**r, "id": r.get("id") or str(uuid.uuid4()), "version_id": version_id, "srn": srn, "is_active": False})
+        return len([r for r in self.student_records if r["version_id"] == version_id])
+
+    def _save_search_questions(self, doc_id: str, version_id: str, doc_category: str, qs: list[dict[str, Any]] | None) -> int:
+        self.document_search_index = [q for q in self.document_search_index if q["version_id"] != version_id]
+        for q in qs or []:
+            self.document_search_index.append({
+                **q,
+                "id": q.get("id") or str(uuid.uuid4()),
+                "document_id": doc_id,
+                "version_id": version_id,
+                "doc_category": q.get("doc_category") or doc_category,
+                "is_active": False,
+            })
+        return len([q for q in self.document_search_index if q["version_id"] == version_id])
+
     def save_timetable_extraction(
         self,
         doc_id: str,
@@ -217,6 +254,14 @@ class InMemoryRepo:
         fallback_semester: int = 1,
         chunks: list[dict[str, Any]] | None = None,
         summary_text: str | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
         seen = set()
@@ -253,7 +298,18 @@ class InMemoryRepo:
             "flagged_count": flagged,
             "warnings": warnings,
         }
-        self.documents[doc_id]["status"] = "review_ready"
+        if search_questions is not None:
+            self._save_search_questions(doc_id, version_id, "timetable", search_questions)
+        self.documents[doc_id].update({
+            "status": "needs_review" if mismatch_warning else "review_ready",
+            "mismatch_warning": mismatch_warning,
+            "structured_payload": structured_payload or self.documents[doc_id].get("structured_payload") or {},
+            "department": canonicalize_branch(department) if department else self.documents[doc_id].get("department"),
+            "semester": semester or self.documents[doc_id].get("semester"),
+            "section": canonicalize_section(section, branch=department) if section else self.documents[doc_id].get("section"),
+            "academic_year": academic_year or self.documents[doc_id].get("academic_year"),
+            "effective_date": effective_date or self.documents[doc_id].get("effective_date"),
+        })
         self.documents[doc_id]["error_message"] = None
         if summary_text:
             self.documents[doc_id]["summary_text"] = summary_text
@@ -271,6 +327,14 @@ class InMemoryRepo:
         entries: list[dict[str, Any]],
         chunks: list[dict[str, Any]] | None = None,
         summary_text: str | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != version_id]
         count = 0
@@ -297,7 +361,18 @@ class InMemoryRepo:
             "flagged_count": flagged,
             "warnings": warnings,
         }
-        self.documents[doc_id]["status"] = "review_ready"
+        if search_questions is not None:
+            self._save_search_questions(doc_id, version_id, "exam_seating", search_questions)
+        self.documents[doc_id].update({
+            "status": "needs_review" if mismatch_warning else "review_ready",
+            "mismatch_warning": mismatch_warning,
+            "structured_payload": structured_payload or self.documents[doc_id].get("structured_payload") or {},
+            "department": canonicalize_branch(department) if department else self.documents[doc_id].get("department"),
+            "semester": semester or self.documents[doc_id].get("semester"),
+            "section": canonicalize_section(section, branch=department) if section else self.documents[doc_id].get("section"),
+            "academic_year": academic_year or self.documents[doc_id].get("academic_year"),
+            "effective_date": effective_date or self.documents[doc_id].get("effective_date"),
+        })
         self.documents[doc_id]["error_message"] = None
         if summary_text:
             self.documents[doc_id]["summary_text"] = summary_text
@@ -317,6 +392,15 @@ class InMemoryRepo:
         warnings: list[str],
         records: list[dict[str, Any]],
         chunks: list[dict[str, Any]],
+        student_records: list[dict[str, Any]] | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         self.universal_records = [r for r in self.universal_records if r["version_id"] != version_id]
         flagged = 0
@@ -332,6 +416,8 @@ class InMemoryRepo:
                     "is_active": False,
                 }
             )
+        sr_cnt = self._save_student_records(version_id, student_records)
+        q_cnt = self._save_search_questions(doc_id, version_id, doc_category, search_questions)
         c_cnt = self._save_chunks(doc_id, version_id, chunks)
         self.jobs[doc_id] = {
             "model_used": model_used,
@@ -346,11 +432,18 @@ class InMemoryRepo:
                 "doc_category": doc_category,
                 "classification_confidence": classification_confidence,
                 "summary_text": summary_text,
-                "status": "review_ready",
+                "status": "needs_review" if mismatch_warning else "review_ready",
+                "mismatch_warning": mismatch_warning,
+                "structured_payload": structured_payload or self.documents[doc_id].get("structured_payload") or {},
+                "department": canonicalize_branch(department) if department else self.documents[doc_id].get("department"),
+                "semester": semester or self.documents[doc_id].get("semester"),
+                "section": canonicalize_section(section, branch=department) if section else self.documents[doc_id].get("section"),
+                "academic_year": academic_year or self.documents[doc_id].get("academic_year"),
+                "effective_date": effective_date or self.documents[doc_id].get("effective_date"),
                 "error_message": None,
             }
         )
-        return {"entry_count": len(records), "chunk_count": c_cnt, "flagged_count": flagged}
+        return {"entry_count": len(records) + sr_cnt, "chunk_count": c_cnt, "flagged_count": flagged, "search_question_count": q_cnt}
 
     def save_local_ingest_extraction(
         self,
@@ -375,6 +468,15 @@ class InMemoryRepo:
         universal_records: list[dict[str, Any]],
         chunks: list[dict[str, Any]],
         ocr_engine_used: str | None = None,
+        student_records: list[dict[str, Any]] | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        mismatch_warning: str | None = None,
+        structured_payload: dict[str, Any] | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> dict[str, Any]:
         self.timetable_entries = [e for e in self.timetable_entries if e["version_id"] != version_id]
         self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != version_id]
@@ -418,13 +520,16 @@ class InMemoryRepo:
                     flagged += 1
                 self.academic_calendar_entries.append({**e, "id": str(uuid.uuid4()), "version_id": version_id, "is_active": False})
             entry_count = len(academic_calendar_entries)
-        elif universal_records:
+        if doc_category not in ("timetable", "exam_seating") and universal_records:
             for r in universal_records:
                 if r.get("needs_review"):
                     flagged += 1
                 self.universal_records.append({**r, "id": str(uuid.uuid4()), "version_id": version_id, "doc_category": doc_category, "is_active": False})
-            entry_count = len(universal_records)
+            entry_count += len(universal_records)
 
+        sr_cnt = self._save_student_records(version_id, student_records)
+        self._save_search_questions(doc_id, version_id, doc_category, search_questions)
+        entry_count += sr_cnt
         c_cnt = self._save_chunks(doc_id, version_id, chunks)
         self.jobs[doc_id] = {
             "model_used": processing_source + (f" ({ocr_engine_used})" if ocr_engine_used else ""),
@@ -447,7 +552,14 @@ class InMemoryRepo:
             "extracted_tables": extracted_tables,
             "raw_extracted_text": raw_extracted_text,
             "processing_duration_ms": processing_duration_ms,
-            "status": "review_ready",
+            "status": "needs_review" if mismatch_warning else "review_ready",
+            "mismatch_warning": mismatch_warning,
+            "structured_payload": structured_payload or self.documents[doc_id].get("structured_payload") or {},
+            "department": canonicalize_branch(department) if department else self.documents[doc_id].get("department"),
+            "semester": semester or self.documents[doc_id].get("semester"),
+            "section": canonicalize_section(section, branch=department) if section else self.documents[doc_id].get("section"),
+            "academic_year": academic_year or self.documents[doc_id].get("academic_year"),
+            "effective_date": effective_date or self.documents[doc_id].get("effective_date"),
             "error_message": None,
         })
         return {"entry_count": entry_count, "chunk_count": c_cnt, "flagged_count": flagged}
@@ -494,6 +606,8 @@ class InMemoryRepo:
             cal_entries = []
             urecs = [r for r in self.universal_records if r["version_id"] == ver["id"]]
         chunks = [c for c in self.document_chunks if c["version_id"] == ver["id"]]
+        s_recs = [r for r in self.student_records if r["version_id"] == ver["id"]]
+        s_qs = [q for q in self.document_search_index if q["version_id"] == ver["id"]]
         return {
             **d,
             "version_number": ver["version_number"],
@@ -503,6 +617,8 @@ class InMemoryRepo:
             "entries": entries,
             "academic_calendar_entries": cal_entries,
             "universal_records": urecs,
+            "student_records": s_recs,
+            "search_questions": s_qs,
             "chunks": chunks,
         }
 
@@ -516,6 +632,14 @@ class InMemoryRepo:
         universal_records: list[dict[str, Any]] | None = None,
         new_doc_category: str | None = None,
         academic_calendar_entries: list[dict[str, Any]] | None = None,
+        student_records: list[dict[str, Any]] | None = None,
+        search_questions: list[dict[str, Any]] | None = None,
+        description: str | None = None,
+        department: str | None = None,
+        semester: int | None = None,
+        section: str | None = None,
+        academic_year: str | None = None,
+        effective_date: str | None = None,
     ) -> None:
         effective = new_doc_category or doc_category
         if new_doc_category:
@@ -558,6 +682,54 @@ class InMemoryRepo:
                 self.universal_records.append(
                     {**r, "id": r.get("id") or str(uuid.uuid4()), "version_id": version_id, "is_active": False}
                 )
+        if student_records is not None:
+            self._save_student_records(version_id, student_records)
+        if search_questions is not None:
+            self._save_search_questions(doc_id, version_id, effective, search_questions)
+        if description is not None:
+            self.documents[doc_id]["description"] = description
+        if department is not None:
+            self.documents[doc_id]["department"] = canonicalize_branch(department)
+        if semester is not None:
+            self.documents[doc_id]["semester"] = semester
+        if section is not None:
+            self.documents[doc_id]["section"] = canonicalize_section(section, branch=department)
+        if academic_year is not None:
+            self.documents[doc_id]["academic_year"] = academic_year
+        if effective_date is not None:
+            self.documents[doc_id]["effective_date"] = effective_date
+        self.documents[doc_id]["mismatch_warning"] = None
+
+    def approve_document(self, doc_id: str, admin_user_id: str) -> dict[str, Any]:
+        d = self.documents.get(doc_id)
+        if not d:
+            raise ValueError("Document not found.")
+        d["status"] = "approved"
+        d["mismatch_warning"] = None
+        d["approved_at"] = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        return {"id": doc_id, "status": "approved", "approved_at": d["approved_at"]}
+
+    def archive_document(self, doc_id: str) -> dict[str, Any]:
+        d = self.documents.get(doc_id)
+        if not d:
+            raise ValueError("Document not found.")
+        ver_id = d["version_id"]
+        for lst in (
+            self.timetable_entries,
+            self.exam_seating_entries,
+            self.academic_calendar_entries,
+            self.universal_records,
+            self.student_records,
+            self.document_chunks,
+            self.document_search_index,
+        ):
+            for item in lst:
+                if item.get("version_id") == ver_id:
+                    item["is_active"] = False
+        self.versions[ver_id]["is_active"] = False
+        d["status"] = "archived"
+        d["archived_at"] = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        return {"id": doc_id, "status": "archived", "archived_at": d["archived_at"]}
 
     def publish_document(
         self,
@@ -613,10 +785,17 @@ class InMemoryRepo:
         for c in self.document_chunks:
             if c["version_id"] == ver_id:
                 c["is_active"] = True
+        for r in self.student_records:
+            if r["version_id"] == ver_id:
+                r["is_active"] = True
+        for q in self.document_search_index:
+            if q["version_id"] == ver_id:
+                q["is_active"] = True
 
         self.versions[ver_id]["is_active"] = True
         self.versions[ver_id]["published_at"] = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
         d["status"] = "published"
+        d["mismatch_warning"] = None
         return {"document_id": doc_id, "version_id": ver_id, "status": "published"}
 
     def delete_document(self, doc_id: str) -> bool:
@@ -628,14 +807,51 @@ class InMemoryRepo:
         self.exam_seating_entries = [e for e in self.exam_seating_entries if e["version_id"] != ver_id]
         self.academic_calendar_entries = [e for e in self.academic_calendar_entries if e["version_id"] != ver_id]
         self.universal_records = [r for r in self.universal_records if r["version_id"] != ver_id]
+        self.student_records = [r for r in self.student_records if r["version_id"] != ver_id]
+        self.document_search_index = [q for q in self.document_search_index if q["version_id"] != ver_id]
         self.document_chunks = [c for c in self.document_chunks if c["version_id"] != ver_id]
         self.storage.delete_bytes(doc_id, storage_key=d.get("storage_key"))
         return True
 
-    def search_universal_context(self, query: str, branch: str, semester: int, section: str) -> dict[str, Any]:
-        tokens = [t.lower() for t in query.split() if len(t) >= 3]
+    def get_active_student_records_for_srn(self, srn: str) -> list[dict[str, Any]]:
+        norm = srn.replace(" ", "").upper()
+        out = []
+        for r in self.student_records:
+            if r.get("is_active") and r.get("srn") == norm:
+                ver = self.versions.get(r["version_id"], {})
+                doc_id = ver.get("document_id", "")
+                doc = self.documents.get(doc_id, {})
+                out.append({**r, "document_id": doc_id, "document_title": doc.get("title", "Student Record"), "doc_category": doc.get("doc_category", "unclassified"), "version_number": 1})
+        return out
+
+    def get_published_search_catalog(self) -> dict[str, Any]:
+        titles = [d["title"] for d in self.documents.values() if d.get("status") == "published" and d.get("title")]
+        cats = {d.get("doc_category") for d in self.documents.values() if d.get("status") == "published" and d.get("doc_category")}
+        cues = [f"{q.get('question_text', '')} {q.get('keywords_text', '')}".strip() for q in self.document_search_index if q.get("is_active")]
+        return {"titles": titles, "categories": cats, "question_cues": cues}
+
+    def search_universal_context(
+        self,
+        query: str,
+        branch: str,
+        semester: int,
+        section: str,
+        limit_records: int = 10,
+        limit_chunks: int = 8,
+        doc_category_hints: set[str] | None = None,
+    ) -> dict[str, Any]:
+        import re as _re
+        tokens = [t.lower() for t in _re.findall(r"[a-zA-Z0-9]+", query or "") if len(t) >= 2]
         matched_chunks = []
         sources: list[dict[str, Any]] = []
+        search_hits = []
+        for q in self.document_search_index:
+            if not q.get("is_active"):
+                continue
+            q_low = (q.get("question_text", "") + " " + q.get("keywords_text", "")).lower()
+            if any(t in q_low for t in tokens):
+                doc = self.documents.get(q["document_id"], {})
+                search_hits.append({**q, "document_title": doc.get("title", "Doc"), "version_number": 1})
         for c in self.document_chunks:
             if not c.get("is_active"):
                 continue
@@ -643,7 +859,7 @@ class InMemoryRepo:
             if any(t in txt_low for t in tokens):
                 doc = self.documents.get(c["document_id"], {})
                 loc = f"Page {c['source_page']}" if c.get("source_page") else (f"Slide {c['source_slide']}" if c.get("source_slide") else None)
-                matched_chunks.append({"document_title": doc.get("title", "Doc"), "source_location": loc, "text": c["chunk_text"]})
+                matched_chunks.append({"document_title": doc.get("title", "Doc"), "doc_category": doc.get("doc_category", "unclassified"), "source_location": loc, "text": c["chunk_text"]})
                 sources.append({"document_id": c["document_id"], "title": doc.get("title", "Doc"), "doc_category": doc.get("doc_category", "unclassified"), "version_number": 1, "source_location": loc})
         cal_records = []
         for e in self.academic_calendar_entries:
@@ -662,8 +878,26 @@ class InMemoryRepo:
                     "document_title": doc.get("title", "Academic Calendar"),
                     "version_number": 1,
                 })
-        matched_records = cal_records + [r for r in self.universal_records if r.get("is_active")]
-        return {"records": matched_records, "chunks": matched_chunks, "sources": sources, "conflicts": []}
+        canon_b = canonicalize_branch(branch)
+        canon_s = canonicalize_section(section, branch=canon_b)
+        active_univ = []
+        for r in self.universal_records:
+            if not r.get("is_active"):
+                continue
+            if r.get("branch") and canonicalize_branch(r["branch"]) != canon_b:
+                continue
+            if r.get("section") and canonicalize_section(r["section"], branch=canon_b) != canon_s:
+                continue
+            ver = self.versions.get(r["version_id"], {})
+            doc_id = ver.get("document_id", "")
+            doc = self.documents.get(doc_id, {})
+            active_univ.append({**r, "document_id": doc_id, "document_title": doc.get("title", "Document"), "version_number": 1})
+        matched_records = cal_records + active_univ
+        for mr in matched_records:
+            did = mr.get("document_id", "")
+            if did and not any(s["document_id"] == did for s in sources):
+                sources.append({"document_id": did, "title": mr.get("document_title", "Document"), "doc_category": mr.get("doc_category", "unclassified"), "version_number": 1})
+        return {"records": matched_records[:limit_records], "chunks": matched_chunks[:limit_chunks], "search_hits": search_hits, "sources": sources, "conflicts": []}
 
     def get_active_timetable_for_student(self, branch: str, semester: int, section: str) -> list[dict[str, Any]]:
         b = canonicalize_branch(branch)

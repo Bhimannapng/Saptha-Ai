@@ -40,6 +40,13 @@ export interface LocalProcessResult {
   sha256_hash: string;
   detected_category: string;
   classification_confidence: string;
+  department?: string | null;
+  semester?: number | null;
+  section?: string | null;
+  academic_year?: string | null;
+  effective_date?: string | null;
+  mismatch_warning?: string | null;
+  structured_payload?: Record<string, unknown>;
   processing_source: string;
   processing_duration_ms: number;
   page_or_sheet_count: number;
@@ -56,6 +63,8 @@ export interface LocalProcessResult {
   exam_seating_entries: Array<Record<string, unknown>>;
   academic_calendar_entries: Array<Record<string, unknown>>;
   universal_records: Array<Record<string, unknown>>;
+  student_records?: Array<Record<string, unknown>>;
+  search_questions?: Array<Record<string, unknown>>;
   summary_text: string;
   gemini_recommendation?: {
     recommended: boolean;
@@ -135,10 +144,12 @@ export const localProcessorClient = {
     options: {
       docCategory: string;
       title: string;
+      description?: string;
       branchHint?: string;
       semesterHint?: string;
       sectionHint?: string;
       examNameHint?: string;
+      academicYearHint?: string;
       pairingToken: string;
     }
   ): Promise<LocalProcessResult> {
@@ -147,10 +158,12 @@ export const localProcessorClient = {
     form.append('file', file);
     form.append('doc_category', options.docCategory);
     form.append('title', options.title);
+    if (options.description) form.append('description', options.description);
     if (options.branchHint) form.append('branch_hint', options.branchHint);
     if (options.semesterHint) form.append('semester_hint', options.semesterHint);
     if (options.sectionHint) form.append('section_hint', options.sectionHint);
     if (options.examNameHint) form.append('exam_name_hint', options.examNameHint);
+    if (options.academicYearHint) form.append('academic_year_hint', options.academicYearHint);
 
     const res = await fetchLocalWithTimeout(
       '/local/process',

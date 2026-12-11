@@ -8,7 +8,9 @@ import type {
   DocumentDetail,
   DocumentSummary,
   ExamSeatingEntry,
+  SearchQuestionEntry,
   StudentProfile,
+  StudentRecordEntry,
   TimetableEntry,
   UniversalRecordEntry,
   UsageSummary,
@@ -138,12 +140,18 @@ export const api = {
     file: File,
     title: string,
     extraction: LocalProcessResult,
-    onSlow?: (s: boolean) => void
+    onSlow?: (s: boolean) => void,
+    metadata?: {
+      description?: string;
+      academicYearHint?: string;
+    }
   ) {
     const form = new FormData();
     form.append('file', file);
     form.append('title', title);
     form.append('extraction_json', JSON.stringify(extraction));
+    if (metadata?.description) form.append('description', metadata.description);
+    if (metadata?.academicYearHint) form.append('academic_year_hint', metadata.academicYearHint);
     return apiRequest<{ document: DocumentDetail; extraction: Record<string, unknown> }>(
       '/api/admin/documents/ingest-local',
       { method: 'POST', body: form },
@@ -184,16 +192,34 @@ export const api = {
     docId: string,
     payload: {
       doc_category?: DocCategory;
+      description?: string | null;
+      department?: string | null;
+      semester?: number | null;
+      section?: string | null;
+      academic_year?: string | null;
+      effective_date?: string | null;
       timetable_entries?: TimetableEntry[];
       exam_seating_entries?: ExamSeatingEntry[];
       academic_calendar_entries?: AcademicCalendarEntry[];
       universal_records?: UniversalRecordEntry[];
+      student_records?: StudentRecordEntry[];
+      search_questions?: SearchQuestionEntry[];
     }
   ) {
     return apiRequest<DocumentDetail>(`/api/admin/documents/${docId}/review`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
+  },
+
+  approveDocument(docId: string, options: { docCategory?: DocCategory } = {}) {
+    return apiRequest<{ approved: boolean; document: DocumentDetail }>(
+      `/api/admin/documents/${docId}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(options.docCategory ? { doc_category: options.docCategory } : {}),
+      }
+    );
   },
 
   publishDocument(
@@ -208,6 +234,43 @@ export const api = {
         body: JSON.stringify(options.docCategory ? { doc_category: options.docCategory } : {}),
       }
     );
+  },
+
+  archiveDocument(docId: string) {
+    return apiRequest<{ archived: boolean; document: DocumentDetail }>(
+      `/api/admin/documents/${docId}/archive`,
+      { method: 'POST' }
+    );
+  },
+
+  replaceDocument(docId: string, form: FormData, onSlow?: (s: boolean) => void) {
+    return apiRequest<{ document: DocumentDetail; extraction: Record<string, unknown> }>(
+      `/api/admin/documents/${docId}/replace`,
+      { method: 'POST', body: form },
+      onSlow,
+      UPLOAD_TIMEOUT_MS
+    );
+  },
+
+  async downloadTemplate(format: 'xlsx' | 'docx') {
+    const token = await getFreshIdToken();
+    const res = await fetchWithTimeout(
+      `${API_BASE}/api/admin/template?format=${format}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      DEFAULT_TIMEOUT_MS
+    );
+    if (!res.ok) {
+      throw new ApiError(res.status, `Failed to download ${format.toUpperCase()} template.`);
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `saptha_ai_document_template.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
   },
 
   deleteDocument(docId: string) {

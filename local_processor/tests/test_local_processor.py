@@ -365,3 +365,72 @@ def test_universal_exam_seating_banner_multipage_headerless_and_typo_audit(local
     ]
     assert all(e["room_number"] == "LH-101" and e["needs_review"] is True for e in rng_entries)
     assert any("Count=5" in w for w in rng_warnings)
+
+
+def test_universal_proctor_fees_mismatch_and_search_generation(local_client):
+    import io
+    from openpyxl import Workbook
+
+    client, tok = local_client
+    hdrs = {"Authorization": "Bearer valid-admin-jwt", "X-Local-Pairing-Token": tok}
+
+    # 1. Proctor Directory CSV -> auto-detected as proctor_directory with fact-only search questions
+    proctor_csv = (
+        "Proctor Name,Department,Section,Email,Phone,Office\n"
+        "Dr. Kavitha R,CSE,CSE 04,kavitha@snpsu.edu.in,9845012345,Block A Cabin 204\n"
+        "Prof. Mahesh K,CSE,CSE 02,mahesh@snpsu.edu.in,9845099999,Block B Room 105\n"
+    ).encode("utf-8")
+    r_proc = client.post(
+        "/local/process",
+        headers=hdrs,
+        data={"doc_category": "auto", "title": "CSE 04 Proctor Details", "description": "Assigned mentors"},
+        files={"file": ("proctors.csv", proctor_csv, "text/csv")},
+    )
+    assert r_proc.status_code == 200
+    proc_body = r_proc.json()
+    assert proc_body["detected_category"] == "proctor_directory"
+    assert not proc_body["mismatch_warning"]
+    assert len(proc_body["universal_records"]) >= 2
+    questions_blob = " | ".join(q["question_text"] for q in proc_body["search_questions"]).lower()
+    assert "proctor" in questions_blob
+    assert "kavitha" in questions_blob
+
+    # 2. Private SRN Pending Fees XLSX -> isolated into student_records, never exposed in shared chunks
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "PendingFees"
+    ws.append(["SRN", "Student Name", "Fee Status", "Pending Amount", "Due Date"])
+    ws.append(["25SUUBECS0210", "Aarav Sharma", "Pending", "18500", "2026-12-20"])
+    ws.append(["25SUUBECS0999", "Diya Rao", "Paid", "0", "2026-12-20"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    r_fee = client.post(
+        "/local/process",
+        headers=hdrs,
+        data={"doc_category": "auto", "title": "Pending Tuition Fees Dec 2026"},
+        files={"file": ("fees.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_fee.status_code == 200
+    fee_body = r_fee.json()
+    assert fee_body["detected_category"] == "fee_rules"
+    assert len(fee_body["student_records"]) == 2
+    srns = {r["srn"] for r in fee_body["student_records"]}
+    assert srns == {"25SUUBECS0210", "25SUUBECS0999"}
+    chunks_blob = " ".join(c["chunk_text"] for c in fee_body["chunks"])
+    assert "25SUUBECS0210" not in chunks_blob
+    assert "18500" not in chunks_blob
+    assert "srn-protected" in chunks_blob.lower()
+
+    # 3. Title vs Content Mismatch Flagging
+    seating_csv = b"SRN,Room,Seat\n25SUUBECS0210,A309,B-14\n25SUUBECS0211,A310,B-15\n"
+    r_mis = client.post(
+        "/local/process",
+        headers=hdrs,
+        data={"doc_category": "auto", "title": "CSE 04 Proctor Contact Details"},
+        files={"file": ("mismatch.csv", seating_csv, "text/csv")},
+    )
+    assert r_mis.status_code == 200
+    mis_body = r_mis.json()
+    assert mis_body["detected_category"] == "exam_seating"
+    assert mis_body["mismatch_warning"]
+    assert mis_body["mismatch_warning"] in mis_body["warnings"]

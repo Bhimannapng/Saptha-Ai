@@ -13,9 +13,12 @@ DocCategory = Literal[
     "timetable",
     "exam_seating",
     "exam_timetable",
+    "exam_document",
+    "proctor_directory",
     "academic_calendar",
     "university_notice",
     "circular",
+    "fee_rules",
     "subject_notes",
     "question_bank",
     "assignment",
@@ -35,7 +38,10 @@ DocumentStatus = Literal[
     "validating_records",
     "processing",
     "awaiting_cloud_ai",
+    "extraction_completed",
+    "needs_review",
     "review_ready",
+    "approved",
     "published",
     "failed",
     "archived",
@@ -325,22 +331,62 @@ class AcademicCalendarDraftEntryUpdate(BaseModel):
     review_note: str | None = None
 
 
+class StudentRecordDraftUpdate(BaseModel):
+    """Admin-editable private SRN-locked student record (fees, attendance, marks, etc.)."""
+
+    id: str | None = None
+    srn: str
+    record_category: str = "general"
+    title: str
+    data: dict[str, Any] = Field(default_factory=dict)
+    as_of_date: date | None = None
+    source_sheet: str | None = None
+    source_row: int | None = None
+    source_cell: str | None = None
+    confidence: ConfidenceLevel = "high"
+    needs_review: bool = False
+    review_note: str | None = None
+
+
+class SearchQuestionDraftUpdate(BaseModel):
+    """Admin-inspectable auto-generated student search cue mapped to an extracted document."""
+
+    id: str | None = None
+    question_text: str
+    keywords_text: str = ""
+    doc_category: str | None = None
+    branch: str | None = None
+    semester: int | None = None
+    section: str | None = None
+    answer_hint_type: str = "structured_record"
+
+
 class ReviewUpdateRequest(BaseModel):
-    """Admin request to save edited draft entries before publishing."""
+    """Admin request to save edited draft entries and metadata before approving/publishing."""
 
     doc_category: DocCategory | None = None
+    description: str | None = None
+    department: str | None = None
+    semester: int | None = Field(default=None, ge=1, le=8)
+    section: str | None = None
+    academic_year: str | None = None
+    effective_date: date | None = None
     timetable_entries: list[TimetableDraftEntryUpdate] | None = None
     exam_seating_entries: list[ExamSeatingDraftEntryUpdate] | None = None
     academic_calendar_entries: list[AcademicCalendarDraftEntryUpdate] | None = None
     universal_records: list[UniversalRecordDraftUpdate] | None = None
+    student_records: list[StudentRecordDraftUpdate] | None = None
+    search_questions: list[SearchQuestionDraftUpdate] | None = None
 
 
 class PublishDocumentRequest(BaseModel):
     """Optional override metadata when publishing a document version."""
 
     doc_category: DocCategory | None = None
+    description: str | None = None
     branch: str | None = None
     semester: int | None = Field(default=None, ge=1, le=8)
     section: str | None = None
+    academic_year: str | None = None
     exam_name: str | None = None
     replace_previous_scope: bool = True

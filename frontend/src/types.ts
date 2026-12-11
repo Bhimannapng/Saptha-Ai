@@ -4,6 +4,9 @@ export type DocCategory =
   | 'timetable'
   | 'exam_seating'
   | 'exam_timetable'
+  | 'exam_document'
+  | 'proctor_directory'
+  | 'fee_rules'
   | 'academic_calendar'
   | 'university_notice'
   | 'circular'
@@ -24,9 +27,12 @@ export type DocumentStatus =
   | 'classifying'
   | 'structuring'
   | 'validating_records'
+  | 'extraction_completed'
+  | 'needs_review'
+  | 'review_ready'
+  | 'approved'
   | 'processing'
   | 'awaiting_cloud_ai'
-  | 'review_ready'
   | 'published'
   | 'failed'
   | 'archived';
@@ -100,8 +106,19 @@ export interface DocumentSummary {
   original_filename: string;
   mime_type: string;
   file_format?: string | null;
+  description?: string | null;
   summary_text?: string | null;
   classification_confidence?: string | null;
+  department?: string | null;
+  semester?: number | null;
+  section?: string | null;
+  academic_year?: string | null;
+  effective_date?: string | null;
+  mismatch_warning?: string | null;
+  structured_payload?: Record<string, unknown> | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  archived_at?: string | null;
   storage_provider?: string | null;
   storage_key?: string | null;
   processing_source?: string | null;
@@ -219,6 +236,32 @@ export interface DocumentChunkPreview {
   chunk_text: string;
 }
 
+export interface StudentRecordEntry {
+  id?: string;
+  srn: string;
+  record_category: string;
+  title: string;
+  data: Record<string, unknown>;
+  as_of_date?: string | null;
+  source_sheet?: string | null;
+  source_row?: number | null;
+  source_cell?: string | null;
+  confidence?: string | null;
+  needs_review?: boolean;
+  review_note?: string | null;
+}
+
+export interface SearchQuestionEntry {
+  id?: string;
+  question_text: string;
+  keywords_text?: string;
+  doc_category?: string | null;
+  branch?: string | null;
+  semester?: number | null;
+  section?: string | null;
+  answer_hint_type?: string | null;
+}
+
 export interface DocumentDetail extends DocumentSummary {
   job?: {
     model_used?: string;
@@ -239,6 +282,8 @@ export interface DocumentDetail extends DocumentSummary {
   entries: (TimetableEntry | ExamSeatingEntry)[];
   academic_calendar_entries?: AcademicCalendarEntry[];
   universal_records?: UniversalRecordEntry[];
+  student_records?: StudentRecordEntry[];
+  search_questions?: SearchQuestionEntry[];
   chunks?: DocumentChunkPreview[];
 }
 
